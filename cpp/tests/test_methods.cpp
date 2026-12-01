@@ -524,3 +524,36 @@ TEST(fast_random_walk_moves_equal_the_original_generator_on_integer_instances) {
         CHECK_MSG(bad == 0, "n=" << c.n << " t=" << c.t << ": " << bad << " differing steps; first: " << msg);
     }
 }
+
+// ga-f v2 design switches (--param x_...): off by default, legal only for ga-f, never in the tunable table, feasible in every
+// combination, also with route-duration limits and several depots.
+TEST(ga_f_design_switches) {
+    for (const std::string& n : {"x_divmode", "x_split", "x_splitload", "x_ox", "x_peninit"})
+        for (const ParamSpec& p : methodParams("ga-f")) CHECK_MSG(p.name != n, n << " must not be tunable");
+    const Instance a = generate(gen(70, 1, 21)), b = generate(gen(60, 3, 22, 6, 1500));
+    for (const Instance* inst : {&a, &b}) {
+        MethodOptions o;
+        o.iters = 900; o.seed = 4;
+        o.params = {{"mu", 6}, {"lambda", 10}, {"divafter", 120}};
+        const Result base = runMethod("ga-f", *inst, o);
+        MethodOptions z = o;                                     // explicit zeros = defaults
+        z.params["x_divmode"] = 0; z.params["x_split"] = 0; z.params["x_ox"] = 0; z.params["x_peninit"] = 0;
+        CHECK_MSG(std::fabs(runMethod("ga-f", *inst, z).cost - base.cost) < 1e-9, "explicit x_ zeros change ga-f");
+        for (int dm = 0; dm <= 2; dm++)
+            for (int sp = 0; sp <= 1; sp++)
+                for (int ox = 0; ox <= 1; ox++)
+                    for (int pi = 0; pi <= 1; pi++) {
+                        MethodOptions e = o;
+                        e.params["x_divmode"] = dm; e.params["x_split"] = sp; e.params["x_ox"] = ox; e.params["x_peninit"] = pi;
+                        const Result r = runMethod("ga-f", *inst, e);
+                        CHECK_MSG(r.best.violations(*inst).empty(), "x_divmode=" << dm << " x_split=" << sp << " x_ox=" << ox << " x_peninit=" << pi);
+                        CHECK(r.cost == runMethod("ga-f", *inst, e).cost);   // deterministic
+                    }
+    }
+    MethodOptions bad;
+    bad.iters = 10;
+    bad.params["x_divmode"] = 2;
+    bool thrown = false;
+    try { runMethod("sisr", a, bad); } catch (const std::exception&) { thrown = true; }
+    CHECK_MSG(thrown, "x_ switches of ga-f must be rejected by other methods");
+}
