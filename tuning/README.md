@@ -53,3 +53,21 @@ budget is equal in wall time, not in iterations.
 * Elite configurations are descriptive; the evidence for tuned vs default is the test-set comparison, not the training result.
 * The training runs use the same wall-time budget as the main study, so tuning cost is `maxExperiments x F x mean(n)/100` core-seconds.
 * A cost below an unproven best-known value only writes an alarm line; below a proven optimum it is treated as a bug.
+
+## Running the study with the tuned parameters
+The final irace configuration of the 18 tunable methods (68 parameters; `results/<method>/best_config.txt`) is compiled into the library
+(`tunedParams(id)`, `cpp/src/methods.cpp`). The defaults of the methods are **not** changed: they stay the reference of the default-parameter study.
+```
+vrp_experiments tuned --methods all                  # value and default of every tuned parameter (tab separated)
+tuning/check_tuned.sh cpp/build/vrp_experiments      # the compiled table equals best_config.txt (exit status 0)
+vrp_experiments bench --tuned --methods @scripts/hpc/methods_main.txt --instances ... --time-per-100 24 --seeds 10 --tag tuned --out DIR
+vrp_experiments run --tuned --method de-f --instance FILE --seed K --time-per-100 24 --out PREFIX    # PREFIX.json: "tuned":true, "params":"..."
+```
+* `--tuned` gives every method its own configuration in one call (no call per method). An explicit `--param name=value` wins over the tuned value.
+* `--pilot R` (bench): the iteration budget of every (instance, method) is checked against the clock: one complete pilot run (seed outside the study, no early stop) is timed, the budget is
+  multiplied by planned / measured until it takes 0.95-1.05 of the planned time (at most R pilot runs); the final budget is stored in `pilot_<tag>.csv` (a resumed job keeps it) and is the `iters` column.
+* `bench` writes `params_<tag>.tsv` (method, parameter, value in force) and refuses to mix parameter sets under one `--tag`: use a tag such as `tuned`
+  and a separate `--out`, so the default-parameter results stay intact and can be paired by instance and seed.
+* Do not reuse the `--budgets` file of the default study: the time per iteration changes with the parameters (population sizes, tenures), so
+  calibrate again (without `--budgets`, or `--calibrate-only` into a new directory); the real solver seconds of every run are recorded.
+* Report tuned against default separately for the 139 test instances (`split/test.txt`) and the 28 training instances (`split/train.txt`).

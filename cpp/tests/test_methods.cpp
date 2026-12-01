@@ -369,3 +369,30 @@ TEST(tunable_parameters_have_valid_tables_and_take_effect) {
     try { runMethod("ga-f", inst, bad); } catch (const std::exception&) { thrown = true; }
     CHECK(thrown);
 }
+
+TEST(tuned_parameter_sets_name_known_parameters_and_run_feasibly) {
+    Instance inst = generate(gen(60, 2, 4));
+    int total = 0;
+    for (const char* id : {"sisr", "ils-f", "sa-f", "ta", "rtr", "tabu-f", "vns-f", "grasp", "alns-f", "lns", "ig-f", "ga-f", "aco", "grasppr-f", "scatter-f",
+                           "brkga-f", "pso", "de-f"}) {
+        const std::string sid = id;
+        const std::map<std::string, double>& t = tunedParams(sid);
+        const std::vector<ParamSpec>& specs = methodParams(sid);
+        CHECK_MSG(t.size() == specs.size(), id << ": the tuned set must give every tunable parameter a value");
+        for (const auto& kv : t) {
+            const ParamSpec* spec = nullptr;
+            for (const ParamSpec& p : specs) if (p.name == kv.first) spec = &p;
+            CHECK_MSG(spec != nullptr, id << ": unknown tuned parameter " << kv.first);
+            if (spec && spec->type == 'i') CHECK_MSG(kv.second == std::floor(kv.second), id << "." << kv.first << " must be an integer");
+            CHECK_MSG(kv.second >= 0, id << "." << kv.first);
+            total++;
+        }
+        if (sid == "sisr") continue;                                // its parameters are fields of SisrOptions (checked through the CLI)
+        MethodOptions o;
+        o.iters = fullBudget(sid) / 4 + 20; o.seed = 5;
+        o.params = t;
+        CHECK_MSG(runMethod(sid, inst, o).best.violations(inst).empty(), id << " with its tuned parameters");
+    }
+    CHECK_MSG(total == 68, "the study has 68 tunable parameters, found " << total);
+    CHECK(tunedParams("msls").empty() && tunedParams("rkrs").empty());
+}
