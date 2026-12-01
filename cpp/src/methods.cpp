@@ -1461,6 +1461,34 @@ const std::vector<ParamSpec>& methodParams(const std::string& id) {
     return f == table.end() ? none : f->second;
 }
 
+const std::map<std::string, double>& tunedParams(const std::string& id) {
+    // Generated from tuning/results/<method>/best_config.txt (irace 4.5.1, E = 2000, F = 24, 28 training instances, seed 1, institutional
+    // cluster); check with tuning/check_tuned.sh.  Fitted on the training instances: report tuned against default on the test instances.
+    static const std::map<std::string, std::map<std::string, double>> table = {
+        {"sisr", {{"cbar", 17.026}, {"lmax", 17}, {"alpha", 0.0024}, {"blink", 0.0249}, {"t0", 1.2649}, {"tf", 0.0103}}},
+        {"ils-f", {{"pmin", 2}, {"prange", 47}, {"failfactor", 12.67}, {"alpha", 0.0011}}},
+        {"sa-f", {{"resetfactor", 7.3221}, {"tfloor", 0.0307}}},
+        {"ta", {{"th0", 0.5893}}},
+        {"rtr", {{"dev0", 0.0106}}},
+        {"tabu-f", {{"beta0", 0.596}, {"betadiv", 7.0622}, {"tmin", 12}, {"tspan", 40}, {"h", 12}, {"kmax", 21}, {"divfactor", 3.148}}},
+        {"vns-f", {{"kmax", 12}, {"t0", 0.3128}}},
+        {"grasp", {{"alpha", 0.056}}},
+        {"alns-f", {{"w", 0.0966}, {"cool", 0.0101}, {"react", 0.1355}, {"eta", 0.0633}, {"xi", 0.3906}, {"qmax", 83}, {"s1", 23.2075}, {"s2", 38.4836}, {"s3", 35.1109}, {"seg", 130}}},
+        {"lns", {{"qlo", 0.1415}, {"qhi", 0.2506}}},
+        {"ig-f", {{"frac", 0.1107}, {"temp", 0.2143}}},
+        {"ga-f", {{"mu", 7}, {"lambda", 19}, {"nelite", 3}, {"nclose", 14}, {"target", 0.2204}, {"repair", 0.438}, {"divafter", 1900}}},
+        {"aco", {{"alpha", 3.5482}, {"beta", 6.0817}, {"rho", 0.2683}, {"ants", 11}}},
+        {"grasppr-f", {{"alpha", 0.2399}, {"elite", 64}, {"pevo", 0.4866}}},
+        {"scatter-f", {{"b", 12}, {"bdiv", 6}}},
+        {"brkga-f", {{"pop", 7}, {"pe", 0.2832}, {"pm", 0.0566}, {"restart", 69}}},
+        {"pso", {{"w0", 0.7427}, {"w1", 0.3096}, {"c1", 1.2961}, {"c2", 2.101}, {"vmax", 0.197}, {"swarm", 42}}},
+        {"de-f", {{"np", 10}, {"cr", 0.8071}, {"fmin", 0.0252}, {"fspan", 0.1152}}},
+    };
+    static const std::map<std::string, double> none;
+    auto f = table.find(id);
+    return f == table.end() ? none : f->second;
+}
+
 const std::vector<std::string>& fullMethodIds() {
     static const std::vector<std::string> ids = {"ils-f", "sa-f", "ta-f", "rtr-f", "tabu-f", "vns-f", "grasp-f", "alns-f", "lns-f", "ig-f", "ga-f", "aco-f", "grasppr-f", "scatter-f", "brkga-f", "pso-f", "de-f"};
     return ids;

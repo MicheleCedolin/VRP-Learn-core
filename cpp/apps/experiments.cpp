@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fcntl.h>
 #include <fstream>
 #include <cctype>
 #include <iostream>
@@ -23,6 +24,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <variant>
 #include <vector>
 
@@ -335,6 +337,20 @@ const std::vector<std::string>& allMethods() {
 
 // target > 0: stop as soon as a feasible solution reaches it (pass proven optima only).  init: common starting solution.
 std::map<std::string, double> tuned;                               // --param name=value: tunable parameters of the method (methodParams)
+bool useTuned = false;                                              // --tuned: every method runs with its final irace configuration (tunedParams)
+// parameters in force for method id: its tuned set when --tuned is given, then explicit --param values on top (they win)
+std::map<std::string, double> paramsFor(const std::string& id) {
+    std::map<std::string, double> p;
+    if (useTuned) p = tunedParams(id);
+    for (const auto& kv : tuned) p[kv.first] = kv.second;
+    return p;
+}
+std::string paramsText(const std::map<std::string, double>& p) {   // "name=value;name=value" for the result files
+    std::string s;
+    char b[64];
+    for (const auto& kv : p) { std::snprintf(b, sizeof b, "%s=%g", kv.first.c_str(), kv.second); s += (s.empty() ? "" : ";") + std::string(b); }
+    return s;
+}
 OpSet excludedOps = 0;                                             // --without: operators switched off in every descent (ablation)
 std::string excludedNames;
 
@@ -349,7 +365,7 @@ Result runAny(const std::string& id, const Instance& inst, int iters, unsigned l
     }
     if (id == "sisr") {
         SisrOptions o; o.iters = iters; o.seed = seed; o.timeLimit = timeLimit; o.target = target; o.init = init;
-        for (const auto& kv : tuned) {
+        for (const auto& kv : paramsFor(id)) {
             if (kv.first == "cbar") o.cbar = kv.second; else if (kv.first == "lmax") o.lmax = (int)std::lround(kv.second); else if (kv.first == "alpha") o.alpha = kv.second;
             else if (kv.first == "blink") o.blink = kv.second; else if (kv.first == "t0") o.t0Factor = kv.second; else if (kv.first == "tf") o.tfFactor = kv.second;
             else throw std::runtime_error("method sisr has no parameter " + kv.first);
@@ -358,7 +374,7 @@ Result runAny(const std::string& id, const Instance& inst, int iters, unsigned l
     }
     if (id == "ils" && !tuned.empty()) throw std::runtime_error("method ils has no tunable parameters in this driver");
     if (id == "ils") { IlsOptions o; o.iters = iters; o.seed = seed; o.timeLimit = timeLimit; o.target = target; o.init = init; o.preset = inst.t > 1 ? "full" : "hgs"; return ils(inst, o); }
-    MethodOptions o; o.iters = iters; o.seed = seed; o.timeLimit = timeLimit; o.target = target; o.init = init; o.excludeOps = excludedOps; o.params = tuned;
+    MethodOptions o; o.iters = iters; o.seed = seed; o.timeLimit = timeLimit; o.target = target; o.init = init; o.excludeOps = excludedOps; o.params = paramsFor(id);
     return runMethod(id, inst, o);
 }
 
@@ -378,8 +394,8 @@ void trimPartialLine(const std::string& path) {
     in.close();
     if (text.empty() || text.back() == '\n') return;
     const size_t cut = text.find_last_of('\n');
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out << (cut == std::string::npos ? std::string() : text.substr(0, cut + 1));
+    // shrink the file in place: unlike rewriting it, this needs no free space (a full disk must not destroy the rows that are kept)
+    if (::truncate(path.c_str(), cut == std::string::npos ? 0 : (off_t)(cut + 1)) != 0) throw std::runtime_error("cannot trim " + path);
 }
 
 // Common starting solution of every method.  The savings solution can use more vehicles than a depot owns on tight-fleet
@@ -418,6 +434,20 @@ std::string baseName(const std::string& path) {
     return s;
 }
 bool fileExists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
+bool freshFile(const std::string& p) { struct stat st; return stat(p.c_str(), &st) != 0 || st.st_size == 0; }   // missing or empty: it needs its header
+// Flush a result file and make the system confirm that the data reached the disk.  A stream only sets a flag when a write fails, and on a
+// network file system the error (disk full, quota) shows up at fsync, not at write: a job that went on after it would compute for hours
+// and lose every result (the first cluster run did exactly that when the disk was full).  A failed write stops the job instead.
+void durable(std::ofstream& s, const std::string& path) {
+    s.flush();
+    bool ok = static_cast<bool>(s);
+    if (ok) {
+        const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND);
+        ok = fd >= 0 && ::fsync(fd) == 0;
+        if (fd >= 0 && ::close(fd) != 0) ok = false;
+    }
+    if (!ok) throw std::runtime_error("cannot write " + path + " (disk full or over quota?); the job stops so that no result is lost silently");
+}
 std::vector<std::string> splitList(const std::string& arg) {       // a,b,c  or  @file (one entry per line, # comments)
     std::vector<std::string> out;
     if (!arg.empty() && arg[0] == '@') {
@@ -448,6 +478,7 @@ struct BenchArgs {
     bool resume = false;                                           // skip runs that are already in bench_<tag>.csv
     bool routes = true;                                            // write the routes of every final solution to routes_<tag>.csv
     bool ops = true;                                               // write the local-search operator statistics to ops_<tag>.csv
+    int pilot = 0;                                                 // --pilot R: time-budget check by up to R complete pilot runs per (instance, method)
 };
 
 int expBench(const BenchArgs& A) {
@@ -508,7 +539,53 @@ int expBench(const BenchArgs& A) {
     }
 
     mkdir(outDir.c_str(), 0755);
+    // --pilot R: the iteration budget of every (instance, method) is checked against the clock before the seeds are run.  One complete
+    // pilot run (a seed outside the study, no early stop) is timed; if it takes less than 0.95 or more than 1.05 of the planned time, the
+    // budget is multiplied by planned / measured and checked again, at most R pilot runs.  The budget finally used is stored in
+    // pilot_<tag>.csv (instance,method,budget_s,iters,pilot_runs,last_ratio), so a resumed job keeps it, and is the column `iters` of every run.
+    std::map<std::string, int> pilotIters;
+    std::ofstream pilotOut;
+    if (A.pilot > 0 && !A.calibrateOnly) {
+        const std::string pp = outDir + "/pilot_" + A.tag + ".csv";
+        if (A.resume) trimPartialLine(pp);                         // a row cut by a killed job must not swallow the next one
+        if (fileExists(pp)) {
+            std::ifstream f(pp);
+            std::string line;
+            std::getline(f, line);
+            while (std::getline(f, line)) {
+                std::stringstream ss(line);
+                std::string inst, m, sec, it, pr, ra;
+                if (std::getline(ss, inst, ',') && std::getline(ss, m, ',') && std::getline(ss, sec, ',') && std::getline(ss, it, ',') && std::getline(ss, pr, ',') && std::getline(ss, ra, ',')) {
+                    try { pilotIters[inst + "," + m] = std::stoi(it); } catch (const std::exception&) {}   // an incomplete last line is ignored
+                }
+            }
+        }
+        const bool pfresh = freshFile(pp);
+        pilotOut.open(pp, std::ios::app);
+        if (!pilotOut) throw std::runtime_error("cannot write " + pp);
+        if (pfresh) { pilotOut << "instance,method,budget_s,iters,pilot_runs,last_ratio\n"; durable(pilotOut, pp); }
+    }
     const std::string path = outDir + "/" + (A.calibrateOnly ? "budgets_" : "bench_") + A.tag + ".csv";
+    if (!A.calibrateOnly) {                                        // record the parameters in force; never mix parameter sets under one tag
+        std::string want;
+        if (useTuned || !tuned.empty()) {
+            want = "method\tparam\tvalue\n";
+            for (const auto& id : ids) for (const auto& kv : paramsFor(id)) { char b[96]; std::snprintf(b, sizeof b, "%s\t%s\t%g\n", id.c_str(), kv.first.c_str(), kv.second); want += b; }
+        }
+        const std::string ppath = outDir + "/params_" + A.tag + ".tsv";
+        std::string have;
+        const bool had = fileExists(ppath);
+        if (had) { std::ifstream pf(ppath); have.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>()); }
+        // a record cut short by a full disk is a prefix of the expected text: it is written again in full, anything else is another parameter set
+        const bool cutShort = had && have != want && want.compare(0, have.size(), have) == 0;
+        if (had && have != want && !cutShort) throw std::runtime_error("tag " + A.tag + " already holds runs with other parameters (" + ppath + "); use another --tag or --out");
+        if ((!had || cutShort) && !want.empty()) {
+            if (!had && fileExists(path) && !freshFile(path)) throw std::runtime_error("tag " + A.tag + " already holds default-parameter rows (" + path + "); use another --tag or --out");
+            std::ofstream pf(ppath, std::ios::trunc);
+            pf << want;
+            durable(pf, ppath);
+        }
+    }
     std::set<std::string> done;                                    // instance,method,seed,without of the finished runs
     if (A.resume && !A.calibrateOnly) {
         for (const char* pre : {"bench_", "trace_", "routes_", "ops_"}) trimPartialLine(outDir + "/" + pre + A.tag + ".csv");
@@ -523,35 +600,38 @@ int expBench(const BenchArgs& A) {
             if (c.size() >= 28) done.insert(c[0] + "," + c[3] + "," + c[4] + "," + (c.size() > 28 ? c[28] : std::string()));
         }
     }
-    const bool fresh = !fileExists(path);
+    const bool fresh = freshFile(path);
     std::ofstream out(path, std::ios::app);
     if (!out) throw std::runtime_error("cannot write " + path);
-    if (fresh) out << (A.calibrateOnly ? "instance,method,budget_s,iters\n"
-                                       : "instance,n,depots,method,seed,budget_s,iters,cost,best_known,gap_pct,routes,seconds,seconds_to_best,iters_to_best,feasible,"
-                                         "c01,c02,c05,c10,c15,c20,c30,c50,c75,c100,proven_optimal,reached_proven_optimum,start_repaired,without\n");
+    if (fresh) {
+        out << (A.calibrateOnly ? "instance,method,budget_s,iters\n"
+                                : "instance,n,depots,method,seed,budget_s,iters,cost,best_known,gap_pct,routes,seconds,seconds_to_best,iters_to_best,feasible,"
+                                  "c01,c02,c05,c10,c15,c20,c30,c50,c75,c100,proven_optimal,reached_proven_optimum,start_repaired,without\n");
+        durable(out, path);
+    }
     // timestamped improvement log: one row per new best solution of a run (iteration, seconds since the start of the run, cost)
     std::ofstream trace;
     if (A.traces && !A.calibrateOnly) {
         const std::string tp = outDir + "/trace_" + A.tag + ".csv";
-        const bool tfresh = !fileExists(tp);
+        const bool tfresh = freshFile(tp);
         trace.open(tp, std::ios::app);
         if (!trace) throw std::runtime_error("cannot write " + tp);
-        if (tfresh) trace << "instance,method,seed,iter,seconds,cost\n";
+        if (tfresh) { trace << "instance,method,seed,iter,seconds,cost\n"; durable(trace, tp); }
     }
     std::ofstream routesOut, opsOut;
     if (A.routes && !A.calibrateOnly) {
         const std::string rp = outDir + "/routes_" + A.tag + ".csv";
-        const bool rfresh = !fileExists(rp);
+        const bool rfresh = freshFile(rp);
         routesOut.open(rp, std::ios::app);
         if (!routesOut) throw std::runtime_error("cannot write " + rp);
-        if (rfresh) routesOut << "instance,method,seed,without,cost,route,depot,load,customers\n";
+        if (rfresh) { routesOut << "instance,method,seed,without,cost,route,depot,load,customers\n"; durable(routesOut, rp); }
     }
     if (A.ops && !A.calibrateOnly) {
         const std::string op = outDir + "/ops_" + A.tag + ".csv";
-        const bool ofresh = !fileExists(op);
+        const bool ofresh = freshFile(op);
         opsOut.open(op, std::ios::app);
         if (!opsOut) throw std::runtime_error("cannot write " + op);
-        if (ofresh) opsOut << "instance,method,seed,without,operator,moves,gain\n";
+        if (ofresh) { opsOut << "instance,method,seed,without,operator,moves,gain\n"; durable(opsOut, op); }
     }
     char buf[512];
     int bad = 0;
@@ -572,13 +652,36 @@ int expBench(const BenchArgs& A) {
         if (startRepaired) std::printf("%s: the savings start exceeded the fleet; all methods start from a repaired solution (%.2f)\n", name.c_str(), start.cost(inst));
         for (const std::string& id : ids) {
             int iters;
-            auto f = budget.find(name + "," + id);
-            if (f != budget.end()) iters = f->second;
+            const std::string key = name + "," + id;
+            auto f = budget.find(key);
+            auto pf = pilotIters.find(key);
+            const bool usePilot = A.pilot > 0 && !A.calibrateOnly;
+            if (usePilot && pf != pilotIters.end()) iters = pf->second;            // fixed by an earlier start of this job
+            else if (f != budget.end()) iters = f->second;
             else if (!A.budgets.empty()) throw std::runtime_error("no budget for " + name + "," + id + " in " + A.budgets);
             else iters = calibrateIters(id, inst, secs);
+            if (usePilot && pf == pilotIters.end()) {
+                int runs = 0;
+                double ratio = 0;
+                while (runs < A.pilot) {
+                    const double t0 = now();
+                    runAny(id, inst, iters, 7654321ULL, 0, 0.0, &start);               // seed outside the study, no early stop
+                    ratio = (now() - t0) / secs;
+                    runs++;
+                    std::printf("%s %s pilot %d: %d iterations, %.3f of the planned time\n", name.c_str(), id.c_str(), runs, iters, ratio);
+                    std::fflush(stdout);
+                    if (ratio >= 0.95 && ratio <= 1.05) break;
+                    iters = (int)std::max(10.0, std::min(1.9e9, iters / std::max(ratio, 1e-3)));
+                }
+                pilotIters[key] = iters;
+                std::snprintf(buf, sizeof buf, "%s,%s,%g,%d,%d,%.4f\n", name.c_str(), id.c_str(), secs, iters, runs, ratio);
+                pilotOut << buf;
+                durable(pilotOut, outDir + "/pilot_" + A.tag + ".csv");
+            }
             if (A.calibrateOnly) {
                 std::snprintf(buf, sizeof buf, "%s,%s,%g,%d\n", name.c_str(), id.c_str(), secs, iters);
-                out << buf << std::flush;
+                out << buf;
+                durable(out, path);
                 std::printf("%s %s %d iterations for %g s\n", name.c_str(), id.c_str(), iters, secs);
                 continue;
             }
@@ -618,17 +721,18 @@ int expBench(const BenchArgs& A) {
                         for (size_t x = 0; x < r.best.routes[q].size(); x++) routesOut << (x ? " " : "") << r.best.routes[q][x] + 1;
                         routesOut << "\n";
                     }
-                    routesOut << std::flush;
+                    durable(routesOut, outDir + "/routes_" + A.tag + ".csv");
                 }
-                if (opsOut.is_open()) { writeOps(opsOut, runKey, r); opsOut << std::flush; }
+                if (opsOut.is_open()) { writeOps(opsOut, runKey, r); durable(opsOut, outDir + "/ops_" + A.tag + ".csv"); }
                 if (trace.is_open()) {
                     for (const HistoryEntry& e : r.history) {
                         std::snprintf(buf, sizeof buf, "%s,%s,%d,%d,%.6f,%.4f\n", name.c_str(), id.c_str(), s, e.iter, e.seconds, e.cost);
                         trace << buf;
                     }
-                    trace << std::flush;
+                    durable(trace, outDir + "/trace_" + A.tag + ".csv");
                 }
-                out << row << std::flush;
+                out << row;
+                durable(out, path);
                 std::printf("%s %s seed %d: %.2f in %.2f s%s\n", name.c_str(), id.c_str(), s, c, dt, feas ? "" : "  INFEASIBLE");
                 std::fflush(stdout);
             }
@@ -677,7 +781,7 @@ int expRun(const RunArgs& A) {
     Result r = runAny(A.method, inst, iters, A.seed, 0, target, &start);
     const bool feas = r.best.violations(inst).empty();
     const double cost = r.best.cost(inst);
-    char buf[512];
+    char buf[1536];
     {
         std::ofstream f(A.out + ".sol");
         if (!f) throw std::runtime_error("cannot write " + A.out + ".sol");
@@ -708,10 +812,10 @@ int expRun(const RunArgs& A) {
         std::snprintf(buf, sizeof buf,
                       "{\"instance\":\"%s\",\"n\":%d,\"depots\":%d,\"method\":\"%s\",\"seed\":%llu,\"budget_s\":%g,\"iters_budget\":%d,\"iters\":%d,"
                       "\"cost\":%.6f,\"routes\":%d,\"seconds\":%.3f,\"seconds_to_best\":%.3f,\"feasible\":%s,\"stop_at\":%g,\"reached_target\":%s,"
-                      "\"start_repaired\":%s,\"rounded\":%s}\n",
+                      "\"start_repaired\":%s,\"rounded\":%s,\"tuned\":%s,\"params\":\"%s\"}\n",
                       inst.name.c_str(), inst.n, inst.t, A.method.c_str(), A.seed, A.seconds, iters, r.iters, cost, r.best.nRoutes(), r.seconds,
                       r.history.back().seconds, feas ? "true" : "false", A.stopAt, r.reachedTarget ? "true" : "false", repaired ? "true" : "false",
-                      inst.rounded ? "true" : "false");
+                      inst.rounded ? "true" : "false", useTuned ? "true" : "false", paramsText(paramsFor(A.method)).c_str());
         f << buf;
     }
     std::printf("%s %s seed %llu: cost %.4f, %d routes, %.2f s, %s%s\n", inst.name.c_str(), A.method.c_str(), A.seed, cost, r.best.nRoutes(), r.seconds,
@@ -726,7 +830,8 @@ int main(int argc, char** argv) {
         if (argc < 2) { std::puts("usage: vrp_experiments construct|ops|depots|meta|methods [--iters N] [--time SEC] [--seeds S] [--out DIR] [--only a,b]\n"
                                 "       vrp_experiments bench --instances NAMES|PATHS|@FILE [--methods all|a,b] [--time SEC | --time-per-100 SEC] [--seeds S] [--seed0 K]\n"
                                 "                             [--budgets FILE | --calibrate-only] [--bks FILE] [--tag NAME] [--out DIR] [--no-traces]\n"
-                                "                             [--no-early-stop] [--no-feasible-start] [--no-routes] [--no-ops] [--without OP[,OP]] [--resume]\n"
+                                "                             [--no-early-stop] [--no-feasible-start] [--no-routes] [--no-ops] [--without OP[,OP]] [--resume] [--pilot R] [--tuned] [--param NAME=VALUE]\n"
+                                "       vrp_experiments tuned [--methods all|a,b]    (final irace values against the defaults, tab separated)\n"
                                 "       vrp_experiments run --method ID --instance FILE --seed K --time SEC [--iters N] [--round auto|yes|no]\n"
                                 "                           [--stop-at VALUE [--tol EPS]] --out PREFIX   (writes PREFIX.sol, .trace.csv, .json)"); return 2; }
         std::string which = argv[1];
@@ -758,12 +863,14 @@ int main(int argc, char** argv) {
             else if (s == "--no-traces") B.traces = false;
             else if (s == "--no-routes") B.routes = false;
             else if (s == "--resume") B.resume = true;
+            else if (s == "--pilot") B.pilot = std::stoi(next());          // check the iteration budget against the clock (R pilot runs at most)
             else if (s == "--param") {                              // name=value, may be given several times
                 const std::string kv = next();
                 const size_t eq = kv.find('=');
                 if (eq == std::string::npos) throw std::runtime_error("--param needs name=value");
                 tuned[kv.substr(0, eq)] = std::stod(kv.substr(eq + 1));
             }
+            else if (s == "--tuned") useTuned = true;                // the final irace configuration of every method (explicit --param values win)
             else if (s == "--no-ops") B.ops = false;
             else if (s == "--without") { excludedNames = next(); excludedOps = opsFromNames(splitList(excludedNames)); std::replace(excludedNames.begin(), excludedNames.end(), ',', '+'); }
             else if (s == "--no-early-stop") B.earlyStop = false;
@@ -797,6 +904,21 @@ int main(int argc, char** argv) {
                     vals += (vals.empty() ? "" : " ") + std::string(v);
                 }
                 if (d.is_open()) d << names << "\n" << vals << "\n";
+            }
+        }
+        else if (which == "tuned") {                                // tuned values against the defaults, tab separated (checked by tuning/check_tuned.sh)
+            const std::vector<std::string> ids = B.methods == "all" ? splitList("@scripts/hpc/methods_main.txt") : splitList(B.methods);
+            std::printf("method\tparam\tvalue\tdefault\n");
+            for (const std::string& id : ids) {
+                const std::map<std::string, double>& t = tunedParams(id);
+                size_t shown = 0;
+                for (const ParamSpec& p : methodParams(id)) {
+                    auto f = t.find(p.name);
+                    if (f == t.end()) continue;
+                    std::printf("%s\t%s\t%g\t%g\n", id.c_str(), p.name.c_str(), f->second, p.def);
+                    shown++;
+                }
+                if (shown != t.size()) throw std::runtime_error("tunedParams(" + id + ") names a parameter that methodParams does not know");
             }
         }
         else if (which == "run") { R.per100 = B.per100; if (timeSet) R.seconds = seconds; R.out = outSet ? outDir : std::string(); R.feasibleStart = B.feasibleStart; return expRun(R); }
