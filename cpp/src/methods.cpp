@@ -1,6 +1,7 @@
 #include "vrplearn/methods.hpp"
 
 #include <algorithm>
+#include <map>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -993,6 +994,69 @@ std::vector<int> orderCrossover(const std::vector<int>& a, const std::vector<int
     }
     return child;
 }
+// ---- ga-f v2 design options (Vidal 2022, HGS-CVRP): used only when switched on with --param x_...; defaults keep ga-f unchanged.
+// Penalised split: routes may carry up to loadFactor x Q (and loadFactor x the duration limit); excess load and excess duration
+// are priced with the current penalties, so the split already trades distance against infeasibility (HGS-CVRP: factor 1.5).
+std::vector<std::vector<int>> splitTourPen(const Instance& I, int d, const std::vector<int>& tour, double penQ, double penD, double loadFactor) {
+    const int m = (int)tour.size(), dn = I.n + d;
+    const double Q = I.capacity[d], Dm = I.maxDuration[d];
+    std::vector<double> f(m + 1, INF);
+    std::vector<int> pred(m + 1, -1);
+    f[0] = 0;
+    for (int i = 0; i < m; i++) {
+        if (f[i] == INF) continue;
+        double q = 0, sv = 0, c = 0;
+        for (int j = i; j < m; j++) {
+            const int v = tour[j];
+            q += I.demand[v];
+            sv += I.service[v];
+            c += j == i ? I.d(dn, v) : I.d(tour[j - 1], v);
+            if (q > loadFactor * Q + EPS && j > i) break;
+            const double full = c + I.d(v, dn), dur = full + sv;
+            if (Dm < INF && dur > loadFactor * Dm + EPS && j > i) break;
+            const double cost = full + penQ * std::max(0.0, q - Q) + (Dm < INF ? penD * std::max(0.0, dur - Dm) : 0.0);
+            if (f[i] + cost < f[j + 1]) { f[j + 1] = f[i] + cost; pred[j + 1] = i; }
+        }
+    }
+    std::vector<std::vector<int>> routes;
+    for (int j = m; j > 0;) {                                            // always reachable: a single customer is always allowed
+        const int i = pred[j];
+        routes.emplace_back(tour.begin() + i, tour.begin() + j);
+        j = i;
+    }
+    std::reverse(routes.begin(), routes.end());
+    return routes;
+}
+Solution decodeChromPen(const Instance& I, const DepotOrder& dord, const std::vector<int>& tour, const std::vector<char>& dep, double penQ, double penD, double loadFactor) {
+    std::vector<std::vector<int>> per(I.t);
+    for (int c : tour) {
+        const auto& o = dord[c];
+        per[I.t > 1 && o.size() > 1 && dep[c] ? o[1] : o[0]].push_back(c);
+    }
+    Solution s;
+    for (int d = 0; d < I.t; d++) {
+        if (per[d].empty()) continue;
+        for (auto& r : splitTourPen(I, d, per[d], penQ, penD, loadFactor)) { s.routes.push_back(std::move(r)); s.depots.push_back(d); }
+    }
+    return repairFleetLimit(I, s);
+}
+// Circular order crossover (HGS-CVRP): start != end, the copied segment may wrap around the end of the tour.
+std::vector<int> orderCrossoverCirc(const std::vector<int>& a, const std::vector<int>& b, PyRandom& rng) {
+    const int n = (int)a.size();
+    if (n < 2) return a;
+    const int i = rng.randrange(n);
+    int j = rng.randrange(n);
+    while (j == i) j = rng.randrange(n);
+    std::vector<int> child(n, -1);
+    std::vector<char> used(n, 0);
+    for (int k = i;; k = (k + 1) % n) { child[k] = a[k]; used[a[k]] = 1; if (k == j) break; }
+    int p = (j + 1) % n;
+    for (int q = 0; q < n; q++) {
+        const int c = b[(j + 1 + q) % n];
+        if (!used[c]) { child[p] = c; p = (p + 1) % n; }
+    }
+    return child;
+}
 
 struct Ind {
     Solution sol;
@@ -1741,6 +1805,14 @@ int defaultIters(const std::string& id) {
 }
 
 static Result runMethodImpl(const std::string& id, const Instance& inst, const MethodOptions& opt);
+// Design switches for ablation: --param x_NAME=VALUE. They are not in methodParams, so irace never tunes them.
+bool designOptionKnown(const std::string& id, const std::string& name) {
+    static const std::map<std::string, std::vector<std::string>> opts = {
+        {"ga-f", {"x_divmode", "x_split", "x_splitload", "x_ox", "x_peninit"}},
+    };
+    auto f = opts.find(id);
+    return f != opts.end() && std::find(f->second.begin(), f->second.end(), name) != f->second.end();
+}
 Result runMethod(const std::string& id, const Instance& inst, const MethodOptions& opt) {
     std::array<long, OP_COUNT> st{};
     std::array<double, OP_COUNT> gn{};
@@ -1748,6 +1820,7 @@ Result runMethod(const std::string& id, const Instance& inst, const MethodOption
     for (const auto& kv : opt.params) {                              // unknown parameter names are errors, not silently ignored
         bool known = false;
         for (const ParamSpec& p : methodParams(id)) known = known || p.name == kv.first;
+        if (kv.first.rfind("x_", 0) == 0) known = designOptionKnown(id, kv.first);   // design switches (ablation), not tuned
         if (!known) throw std::runtime_error("method " + id + " has no parameter " + kv.first);
     }
     g_opStats = &st;

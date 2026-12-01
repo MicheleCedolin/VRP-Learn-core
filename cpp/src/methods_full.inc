@@ -555,8 +555,29 @@ Result runGaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
     const int mu = std::max(4, ipar(o, "mu", 25)), lambda = std::max(1, ipar(o, "lambda", 40)), nElite = ipar(o, "nelite", 4), nClose = ipar(o, "nclose", 5),
               divAfter = ipar(o, "divafter", 4000), window = 100;
     const double targetFeasible = par(o, "target", 0.2), penInc = 1.2, penDec = 0.85, repairProb = par(o, "repair", 0.5), repairMult = 10;
-    const double arc = std::max(init.cost(I), 1e-9) / (I.n + std::max(1, init.nRoutes())), penQ0 = arc / std::max(I.totalDemand() / I.n, 1e-9);
+    // ---- ga-f v2 design switches (--param x_...; all off by default = ga-f as tuned)
+    //   x_divmode 0: counter reset on a new GLOBAL best, keep mu/3 per sub-population (legacy);
+    //             1: counter reset on a new best feasible of the current restart, keep mu/3 (Vidal et al. 2012, 2013);
+    //             2: as 1, but the populations are cleared completely (HGS-CVRP restart, Vidal 2022).
+    //             In 1 and 2 only offspring iterations count (not initial individuals), as in HGS-CVRP.
+    //   x_split 1: penalised split with load up to x_splitload x Q (default 1.5);  x_ox 1: circular order crossover;
+    //   x_peninit 1: penalty init max(0.1, min(1000, maxDist / maxDemand)) with bounds [0.1, 1e5] (HGS-CVRP).
+    const int divMode = ipar(o, "x_divmode", 0), useSplitPen = ipar(o, "x_split", 0), useOxCirc = ipar(o, "x_ox", 0), penInit = ipar(o, "x_peninit", 0);
+    const double splitLoad = par(o, "x_splitload", 1.5);
+    const double arc = std::max(init.cost(I), 1e-9) / (I.n + std::max(1, init.nRoutes()));
+    double penQ0 = arc / std::max(I.totalDemand() / I.n, 1e-9), penQlo = penQ0 * 1e-2, penQhi = penQ0 * 1e4;
+    if (penInit == 1) {
+        double maxDist = 0, maxDem = 0;
+        const int N = I.n + I.t;
+        for (int a = 0; a < N; a++) for (int b = a + 1; b < N; b++) maxDist = std::max(maxDist, I.d(a, b));
+        for (int c = 0; c < I.n; c++) maxDem = std::max(maxDem, I.demand[c]);
+        penQ0 = std::max(0.1, std::min(1000.0, maxDist / std::max(maxDem, 1e-9)));
+        penQlo = 0.1;
+        penQhi = 1e5;
+    }
     double penQ = penQ0, penD = 1.0;
+    const double penDlo = penInit == 1 ? 0.1 : 1e-2, penDhi = penInit == 1 ? 1e5 : 1e4;
+    double bestRestart = INF;                                        // best feasible penalised cost since the last restart (x_divmode 1, 2)
     const Preset ps = preset(presetOf(I, o));
 
     HPop F, X;                                                       // feasible / infeasible
@@ -584,7 +605,12 @@ Result runGaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
     auto insert = [&](HInd x) {
         x.pc = pcOf(x);
         HPop& pop = x.feasible() ? F : X;
-        if (x.feasible() && T.offer(x.sol, x.dist + o.lamFleet * x.fleetEx)) nonImp = 0;
+        if (x.feasible()) {
+            const double c = x.dist + o.lamFleet * x.fleetEx;
+            const bool globalBest = T.offer(x.sol, c);
+            if (divMode == 0) { if (globalBest) nonImp = 0; }
+            else if (c < bestRestart - 1e-9) { bestRestart = c; nonImp = 0; }
+        }
         pop.add(std::move(x));
         if ((int)pop.v.size() >= mu + lambda) pop.survivors(mu, nElite, nClose);
     };
@@ -608,7 +634,7 @@ Result runGaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
         rng.shuffle(tour);
         std::vector<char> dep(I.n, 0);
         if (I.t > 1) for (int c = 0; c < I.n; c++) dep[c] = rng.random() >= 0.75 ? 1 : 0;
-        return decodeChrom(I, dord, tour, dep);
+        return useSplitPen ? decodeChromPen(I, dord, tour, dep, penQ, penD, splitLoad) : decodeChrom(I, dord, tour, dep);
     };
     auto pick = [&]() -> const HInd& {                               // binary tournament over both sub-populations
         const int total = (int)F.v.size() + (int)X.v.size();
@@ -621,7 +647,8 @@ Result runGaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
     int initLeft = 4 * mu, it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
-        nonImp++;
+        const bool offspring = !(it == 1 || initLeft > 0 || F.v.size() + X.v.size() < 2);
+        if (divMode == 0 || offspring) nonImp++;
         if (it == 1) process(init.nonEmpty());
         else if (initLeft > 0 || F.v.size() + X.v.size() < 2) { process(randomIndividual()); if (initLeft > 0) initLeft--; }
         else {
@@ -630,22 +657,26 @@ Result runGaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
             const HInd* p1 = &pick();
             const HInd* p2 = &pick();
             for (int t = 0; t < 5 && p2 == p1; t++) p2 = &pick();
-            std::vector<int> tour = orderCrossover(p1->tour, p2->tour, rng);
+            std::vector<int> tour = useOxCirc ? orderCrossoverCirc(p1->tour, p2->tour, rng) : orderCrossover(p1->tour, p2->tour, rng);
             std::vector<char> dep(I.n);
             for (int c = 0; c < I.n; c++) dep[c] = rng.random() < 0.5 ? p1->dep[c] : p2->dep[c];
-            process(decodeChrom(I, dord, tour, dep));
+            process(useSplitPen ? decodeChromPen(I, dord, tour, dep, penQ, penD, splitLoad) : decodeChrom(I, dord, tour, dep));
         }
         if (seen >= window) {                                        // penalty adaptation towards the target share of feasible offspring
             const double fq = (double)okQ / seen, fd = (double)okD / seen;
-            if (fq < targetFeasible - 0.05) penQ = std::min(penQ * penInc, penQ0 * 1e4); else if (fq > targetFeasible + 0.05) penQ = std::max(penQ * penDec, penQ0 * 1e-2);
-            if (fd < targetFeasible - 0.05) penD = std::min(penD * penInc, 1e4); else if (fd > targetFeasible + 0.05) penD = std::max(penD * penDec, 1e-2);
+            if (fq < targetFeasible - 0.05) penQ = std::min(penQ * penInc, penQhi); else if (fq > targetFeasible + 0.05) penQ = std::max(penQ * penDec, penQlo);
+            if (fd < targetFeasible - 0.05) penD = std::min(penD * penInc, penDhi); else if (fd > targetFeasible + 0.05) penD = std::max(penD * penDec, penDlo);
             okQ = okD = seen = 0;
             for (HInd& x : X.v) x.pc = pcOf(x);
             X.stale = true;
         }
         if (nonImp >= divAfter) {                                    // diversification
-            F.keepBest(mu / 3);
-            X.keepBest(mu / 3);
+            if (divMode == 2) { F.keepBest(0); X.keepBest(0); bestRestart = INF; }
+            else {
+                F.keepBest(mu / 3);
+                X.keepBest(mu / 3);
+                if (divMode == 1) { bestRestart = INF; for (const HInd& x : F.v) bestRestart = std::min(bestRestart, x.dist + o.lamFleet * x.fleetEx); }
+            }
             initLeft = 4 * mu;
             nonImp = 0;
         }
