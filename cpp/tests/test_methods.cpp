@@ -1,6 +1,7 @@
 // Tests of the C++ twins of the browser methods (sa, tabu, vns, alns, ga) and of the optimal split.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <numeric>
 #include <set>
 #include <sys/stat.h>
@@ -395,4 +396,131 @@ TEST(tuned_parameter_sets_name_known_parameters_and_run_feasibly) {
     }
     CHECK_MSG(total == 68, "the study has 68 tunable parameters, found " << total);
     CHECK(tunedParams("msls").empty() && tunedParams("rkrs").empty());
+}
+
+TEST(fast_ruin_and_recreate_equals_the_reference_without_blink) {
+    // FastRR (cached edge costs, row access, in-place ruin) must make the same moves as RRState when no position is blinked.
+    struct Case { int n, t; unsigned long long seed; double avgRoute, maxDur; };
+    for (const Case& c : {Case{60, 1, 3, 6, INF}, Case{120, 1, 5, 8, INF}, Case{90, 3, 7, 5, INF}, Case{70, 2, 9, 4, 400.0}}) {
+        Instance inst = generate(gen(c.n, c.t, c.seed, c.avgRoute, c.maxDur));
+        std::string msg;
+        const int bad = fastRRSelfCheck(inst, 300, 17, &msg);
+        CHECK_MSG(bad == 0, "n=" << c.n << " t=" << c.t << ": " << bad << " differing steps; first: " << msg);
+    }
+}
+
+TEST(fast_pair_evaluation_is_bit_identical_to_the_reference) {
+    // bestPairFast shares prefixes between candidates but must perform the same floating-point operations as bestPair: every candidate
+    // pair (u, v) of random, infeasible and local-search states gives the same best move bit for bit, in hard and in soft mode.
+    struct Case { int n, t; unsigned long long seed; double avgRoute, maxDur; };
+    long compared = 0, withMove = 0;
+    for (const Case& c : {Case{60, 1, 3, 6, INF}, Case{80, 1, 5, 4, INF}, Case{70, 3, 7, 5, INF}, Case{70, 2, 9, 4, 400.0}, Case{50, 1, 13, 9, 350.0}}) {
+        Instance inst = generate(gen(c.n, c.t, c.seed, c.avgRoute, c.maxDur));
+        LSContext ctx(inst, 12);
+        for (int rep = 0; rep < 6; rep++) {
+            PyRandom rng(100 + rep);
+            std::vector<int> tour(inst.n);
+            std::iota(tour.begin(), tour.end(), 0);
+            rng.shuffle(tour);
+            Solution sol;                                              // random routes of random lengths and depots (capacity may be violated)
+            size_t pos = 0;
+            while (pos < tour.size()) {
+                size_t len = std::min<size_t>(tour.size() - pos, 1 + (size_t)(rng.random() * 2 * c.avgRoute));
+                sol.routes.push_back(std::vector<int>(tour.begin() + pos, tour.begin() + pos + len));
+                sol.depots.push_back((int)(rng.random() * inst.t) % inst.t);
+                pos += len;
+            }
+            LSState st(ctx, sol, rep % 2 ? 1e6 : 37.5);
+            const bool soft = rep % 3 != 0;
+            if (soft) st.setSoft(0.8 + rep, 0.45 * rep);
+            for (int round = 0; round < 3; round++) {
+                for (OpSet ops : {preset("basic").ops, preset("hgs").ops, preset("full").ops, opBit(OP_RELOCATE), opBit(OP_SWAP) | opBit(OP_TWO_OPT_STAR)})
+                    for (int rl : {1, 2, 3})
+                        for (int sl : {1, 2}) {
+                            Move last;
+                            for (int u = 0; u < inst.n; u++)
+                                for (double thr : {-1e-9, 1e18}) {
+                                    Move a, b;
+                                    a.delta = b.delta = thr;
+                                    for (int v : ctx.nbrs[u]) { st.scanPairRef(u, v, ops, rl, sl, a); st.scanPairFast(u, v, ops, rl, sl, b); }
+                                    compared++;
+                                    bool same = a.valid == b.valid && std::memcmp(&a.delta, &b.delta, sizeof(double)) == 0;
+                                    if (a.valid && b.valid)
+                                        same = same && a.op == b.op && a.A == b.A && a.B == b.B && a.pa.k == b.pa.k && a.pb.k == b.pb.k;
+                                    if (a.valid && b.valid && same) {
+                                        for (int q = 0; q < a.pa.k; q++) same = same && a.pa.p[q].R == b.pa.p[q].R && a.pa.p[q].i == b.pa.p[q].i && a.pa.p[q].j == b.pa.p[q].j && a.pa.p[q].rev == b.pa.p[q].rev;
+                                        for (int q = 0; q < a.pb.k; q++) same = same && a.pb.p[q].R == b.pb.p[q].R && a.pb.p[q].i == b.pb.p[q].i && a.pb.p[q].j == b.pb.p[q].j && a.pb.p[q].rev == b.pb.p[q].rev;
+                                    }
+                                    CHECK_MSG(same, "case n=" << c.n << " t=" << c.t << " rep=" << rep << " u=" << u << " ops=" << ops << " rl=" << rl << " sl=" << sl << " delta " << a.delta << " vs " << b.delta);
+                                    if (!same) return;
+                                    if (a.valid) { withMove++; last = a; }
+                                }
+                            (void)last;
+                        }
+                // move to another state: a few applied best moves, then a full descent
+                for (int step = 0; step < 15; step++) {
+                    Move m; m.delta = -1e-9;
+                    int u = (int)(rng.random() * inst.n) % inst.n;
+                    for (int v : ctx.nbrs[u]) st.scanPairRef(u, v, preset("hgs").ops, 2, 2, m);
+                    if (m.valid) st.applyMove(m);
+                }
+            }
+        }
+    }
+    CHECK_MSG(compared > 1000 && withMove > 100, "too few comparisons: " << compared << " / " << withMove);
+}
+
+TEST(fast_swap_star_is_bit_identical_to_the_reference) {
+    struct Case { int n, t; unsigned long long seed; double avgRoute, maxDur; };
+    long compared = 0, withMove = 0;
+    for (const Case& c : {Case{60, 1, 3, 6, INF}, Case{90, 1, 5, 4, INF}, Case{70, 3, 7, 5, INF}, Case{70, 2, 9, 4, 400.0}, Case{60, 1, 13, 9, 330.0}}) {
+        Instance inst = generate(gen(c.n, c.t, c.seed, c.avgRoute, c.maxDur));
+        LSContext ctx(inst, 12);
+        for (int rep = 0; rep < 8; rep++) {
+            PyRandom rng(200 + rep);
+            std::vector<int> tour(inst.n);
+            std::iota(tour.begin(), tour.end(), 0);
+            rng.shuffle(tour);
+            Solution sol;
+            size_t pos = 0;
+            while (pos < tour.size()) {
+                size_t len = std::min<size_t>(tour.size() - pos, 1 + (size_t)(rng.random() * 2 * c.avgRoute));
+                sol.routes.push_back(std::vector<int>(tour.begin() + pos, tour.begin() + pos + len));
+                sol.depots.push_back((int)(rng.random() * inst.t) % inst.t);
+                pos += len;
+            }
+            LSState st(ctx, sol);
+            for (int state = 0; state < 3; state++) {
+                for (int u = 0; u < inst.n; u++)
+                    for (int v : ctx.nbrs[u]) {
+                        if (st.routeOf(u) == st.routeOf(v)) continue;
+                        Move a, b;
+                        st.scanSwapStarRef(u, v, a);
+                        st.scanSwapStarFast(u, v, b);
+                        compared++;
+                        bool same = a.valid == b.valid && std::memcmp(&a.delta, &b.delta, sizeof(double)) == 0;
+                        if (a.valid && b.valid) same = same && a.A == b.A && a.B == b.B && a.ss[0] == b.ss[0] && a.ss[1] == b.ss[1] && a.ss[2] == b.ss[2] && a.ss[3] == b.ss[3];
+                        CHECK_MSG(same, "swap* differs: n=" << c.n << " rep=" << rep << " u=" << u << " v=" << v << " " << a.delta << " vs " << b.delta);
+                        if (!same) return;
+                        if (a.valid) withMove++;
+                    }
+                RunOptions ro;                                         // next state: a short descent that leaves SWAP* moves for later
+                ro.ops = preset("basic").ops; ro.maxPasses = 1 + state;
+                st.run(ro, rng);
+            }
+        }
+    }
+    CHECK_MSG(compared > 500 && withMove > 20, "too few comparisons: " << compared << " / " << withMove);
+}
+
+TEST(fast_random_walk_moves_equal_the_original_generator_on_integer_instances) {
+    struct Case { int n, t; unsigned long long seed; double avgRoute, maxDur; };
+    for (const Case& c : {Case{60, 1, 3, 6, INF}, Case{120, 1, 5, 12, INF}, Case{80, 1, 17, 3, INF}, Case{70, 3, 7, 5, INF}, Case{70, 2, 9, 4, 450.0}, Case{60, 1, 13, 9, 480.0}}) {
+        GenParams gp = gen(c.n, c.t, c.seed, c.avgRoute, c.maxDur);
+        gp.rounded = true;
+        Instance inst = generate(gp);
+        std::string msg;
+        const int bad = walkSelfCheck(inst, 30000, 11 + c.seed, &msg);
+        CHECK_MSG(bad == 0, "n=" << c.n << " t=" << c.t << ": " << bad << " differing steps; first: " << msg);
+    }
 }

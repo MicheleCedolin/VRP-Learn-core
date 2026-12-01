@@ -62,6 +62,11 @@ const std::vector<std::string>& fullMethodIds();
 int defaultIters(const std::string& id);
 Result runMethod(const std::string& id, const Instance& inst, const MethodOptions& opt = MethodOptions());
 
+// Test hook: the integer-exact random-walk move generator against the original one over `steps` random moves (same draws, same
+// feasibility, same delta bit for bit, same route lists after applying).  Returns the number of differing steps; the first is described in *msg.
+// Returns -1 if the instance is not integer-exact (the fast path is then never used).
+int walkSelfCheck(const Instance& inst, int steps, unsigned long long seed, std::string* msg = nullptr);
+
 // Exposed for the unit tests.
 // Optimal split of a giant tour (Prins 2004) for one depot: best partition of `tour` into consecutive routes that respect
 // capacity and the duration limit; the order of the tour is kept.
