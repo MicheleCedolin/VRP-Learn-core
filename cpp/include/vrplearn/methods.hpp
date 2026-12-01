@@ -39,6 +39,10 @@ struct MethodOptions {
 // Covers the twenty methods of the study (scripts/hpc/methods_main.txt); sisr is included (its values go to SisrOptions).
 struct ParamSpec { std::string name; char type; double def, lo, hi; bool logScale; std::string doc; };
 const std::vector<ParamSpec>& methodParams(const std::string& id);
+// Final irace configuration of each of the 18 tunable methods (empty for msls and rkrs): values of tuning/results/<method>/best_config.txt
+// (cluster runs, state of 2026-11-25).  The defaults of the methods are NOT changed: they stay the reference of the default-parameter study;
+// the tuned set is applied only on request (vrp_experiments --tuned, or MethodOptions::params = tunedParams(id)).
+const std::map<std::string, double>& tunedParams(const std::string& id);
 // runMethod fills Result::opStats / opGain with the moves applied and the cost decrease obtained per local-search operator,
 // summed over all descents of the run (random moves and removal / insertion operators are not counted there).
 
