@@ -53,6 +53,10 @@ struct LSContext {
     std::vector<std::vector<int>> adj;           // all customers by distance (incl. itself first); lazily filled
 
     explicit LSContext(const Instance& inst, int k = 20);
+    // true when every distance, demand and service time is an integer (and the matrix is symmetric, magnitudes far below 2^53): every sum of
+    // them is then exact, so a route cost may be updated from its changed edges and still equals the left-to-right sum bit for bit
+    bool intExact() const;
+    mutable int intExactCache_ = -1;
     void ensureAdjacency();                      // needed by the string-removal ruin
 };
 
@@ -122,6 +126,11 @@ public:
     std::function<bool(const Move&)> admissible; // optional filter applied to every candidate that would become the best (tabu status)
     // best move between u and v / best new-route move of u; a candidate replaces `best` if its delta is smaller than best.delta
     void scanPair(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best) { bestPair(u, v, ops, relocLen, swapLen, best); }
+    // test hooks: the reference and the fast pair evaluation, independent of the VRP_LS_FAST switch
+    void scanPairRef(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best) { bestPairRef(u, v, ops, relocLen, swapLen, best); }
+    void scanPairFast(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best) { bestPairFast(u, v, ops, relocLen, swapLen, best); }
+    void scanSwapStarRef(int u, int v, Move& m) { swapStarRef(where_[u], where_[v], m); }
+    void scanSwapStarFast(int u, int v, Move& m) { swapStarFast(where_[u], where_[v], m); }
     void scanNewRoute(int u, int relocLen, Move& best) { newRouteMove(u, relocLen, best); }   // `best` is valid until the next call
     std::vector<RouteData*> applyMove(const Move& m) { return apply(m); }
     const RouteData* routeOf(int c) const { return where_[c]; }
@@ -152,8 +161,12 @@ private:
     static std::vector<int> build(const Pieces& ps);
     std::vector<RouteData*> apply(const Move& m);
     void bestPair(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best);
+    void bestPairRef(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best);    // the original generic evaluation
+    void bestPairFast(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best);   // same arithmetic, shared prefixes (VRP_LS_FAST)
     void newRouteMove(int u, int relocLen, Move& best);
     void swapStar(RouteData* A, RouteData* B, Move& best) const;
+    void swapStarRef(RouteData* A, RouteData* B, Move& best) const;
+    void swapStarFast(RouteData* A, RouteData* B, Move& best) const;     // same arithmetic, no per-customer vectors
     std::vector<RouteData*> applySwapStar(const Move& m);
 };
 

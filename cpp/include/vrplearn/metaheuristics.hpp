@@ -70,6 +70,9 @@ struct SisrOptions {
     LSContext* ctx = nullptr;                   // default: built internally (k = 20)
 };
 Result sisr(const Instance& inst, const SisrOptions& opt = SisrOptions());
+// Test hook: runs `steps` ruin-and-recreate steps (blink = 0) on RRState and on the faster FastRR with the same random numbers for the ruin and
+// returns the number of steps in which the removed customers, the routes or the cost differ (0 = identical).  `msg` receives the first difference.
+int fastRRSelfCheck(const Instance& inst, int steps, unsigned long long seed, std::string* msg = nullptr);
 
 struct IlsOptions {
     int iters = 500;

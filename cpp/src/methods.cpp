@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -91,6 +93,7 @@ struct WR {
     std::vector<int> nodes;
     double cost = 0, load = 0, svc = 0;
     bool live = false;
+    std::vector<double> pc, pq, ps;                        // integer-exact mode: path cost depot -> nodes[k], prefix demand / service (size L + 1)
 };
 enum Kind { K_RELOCATE, K_OROPT, K_SWAP, K_TWOOPT, K_TWOOPTSTAR, K_NEWROUTE };
 const std::vector<Kind> KINDS = {K_RELOCATE, K_OROPT, K_SWAP, K_TWOOPT, K_TWOOPTSTAR};
@@ -102,11 +105,17 @@ struct Cand {
     int ra = -1, rb = -1, d = -1;                          // rb = -1: the move touches one route only; d: depot of the new route
     std::vector<int> na, nb;
     std::vector<std::pair<int, int>> puts, leaves;         // (customer, route) attributes for the tabu memory (-1: a new route)
+    // lazy candidates (Walk::randomMoveFast): the route lists na / nb are not built until the move is applied
+    bool lazy = false;
+    int pu = -1, pv = -1, pi = 0, pj = 0, pl = 0, pafter = 0, prb = -1;
+    bool prev = false, pvar = false;
 };
 
 class Walk {
 public:
     Walk(const LSContext& ctx, const Solution& sol) : I(ctx.inst), ctx_(ctx) {
+        static const bool ref = std::getenv("VRP_WALK_REF") != nullptr;     // VRP_WALK_REF=1: always the original move generator
+        fast_ = !ref && ctx.intExact();
         where.assign(I.n, -1);
         pos.assign(I.n, 0);
         cnt.assign(I.t, 0);
@@ -241,7 +250,214 @@ public:
         return true;
     }
 
+    // random move through the exact-integer fast path when the instance allows it (identical draws, identical results), else the original
+    bool move(PyRandom& rng, const std::vector<Kind>& kinds, Cand& m) { return fast_ ? randomMoveFast(rng, kinds, m) : randomMove(rng, kinds, m); }
+    bool fastPath() const { return fast_; }
+
     void apply(const Cand& m) {
+        if (m.lazy) { Cand f = m; materialize(f); applyFull(f); }
+        else applyFull(m);
+    }
+
+    // builds the route lists of a lazy candidate exactly as randomMove builds them
+    void materialize(Cand& m) const {
+        const int ra = m.ra, i = m.pi, j = m.pj, l = m.pl, after = m.pafter, u = m.pu, v = m.pv;
+        const std::vector<int>& an = R[ra].nodes;
+        const int LA = (int)an.size();
+        m.na.clear(); m.nb.clear(); m.puts.clear(); m.leaves.clear();
+        m.lazy = false;
+        if (m.kind == K_NEWROUTE) {
+            m.na = an;
+            m.na.erase(m.na.begin() + i);
+            m.nb = {u};
+            m.puts = {{u, -1}};
+            m.leaves = {{u, ra}};
+            return;
+        }
+        const int rb = m.prb;
+        const std::vector<int>& bn = R[rb].nodes;
+        const int LB = (int)bn.size();
+        (void)LB; (void)LA;
+        if (m.kind == K_RELOCATE || m.kind == K_OROPT) {
+            std::vector<int> seg(an.begin() + i, an.begin() + i + l), s = seg;
+            if (m.prev) std::reverse(s.begin(), s.end());
+            if (rb == ra) {
+                std::vector<int> rest(an.begin(), an.begin() + i);
+                rest.insert(rest.end(), an.begin() + i + l, an.end());
+                const int jj = j > i ? j - l : j, p = jj + after;
+                m.na.assign(rest.begin(), rest.begin() + p);
+                m.na.insert(m.na.end(), s.begin(), s.end());
+                m.na.insert(m.na.end(), rest.begin() + p, rest.end());
+            } else {
+                m.na.assign(an.begin(), an.begin() + i);
+                m.na.insert(m.na.end(), an.begin() + i + l, an.end());
+                const int p = j + after;
+                m.nb.assign(bn.begin(), bn.begin() + p);
+                m.nb.insert(m.nb.end(), s.begin(), s.end());
+                m.nb.insert(m.nb.end(), bn.begin() + p, bn.end());
+                for (int c : seg) { m.puts.push_back({c, rb}); m.leaves.push_back({c, ra}); }
+            }
+        } else if (m.kind == K_SWAP) {
+            if (rb == ra) {
+                m.na = an;
+                m.na[i] = v;
+                m.na[j] = u;
+            } else {
+                m.na = an;
+                m.nb = bn;
+                m.na[i] = v;
+                m.nb[j] = u;
+                m.puts = {{u, rb}, {v, ra}};
+                m.leaves = {{u, ra}, {v, rb}};
+            }
+        } else if (m.kind == K_TWOOPT) {
+            const int lo = std::min(i, j), hi = std::max(i, j);
+            m.na.assign(an.begin(), an.begin() + lo + 1);
+            m.na.insert(m.na.end(), an.rend() - hi - 1, an.rend() - lo - 1);
+            m.na.insert(m.na.end(), an.begin() + hi + 1, an.end());
+        } else {
+            if (m.pvar) {
+                m.na.assign(an.begin(), an.begin() + i + 1);
+                m.na.insert(m.na.end(), bn.rend() - j - 1, bn.rend());
+                m.nb.assign(an.rbegin(), an.rend() - i - 1);
+                m.nb.insert(m.nb.end(), bn.begin() + j + 1, bn.end());
+            } else {
+                m.na.assign(an.begin(), an.begin() + i + 1);
+                m.na.insert(m.na.end(), bn.begin() + j + 1, bn.end());
+                m.nb.assign(bn.begin(), bn.begin() + j + 1);
+                m.nb.insert(m.nb.end(), an.begin() + i + 1, an.end());
+            }
+        }
+    }
+
+    // Same random draws, same return value and same delta as randomMove (integer-exact instances only), but the new route lists
+    // are not built: costs follow from the changed edges and the prefix sums of the two routes.
+    bool randomMoveFast(PyRandom& rng, const std::vector<Kind>& kinds, Cand& m) {
+        m.kind = K_RELOCATE; m.delta = 0; m.ra = -1; m.rb = -1; m.d = -1;
+        m.na.clear(); m.nb.clear(); m.puts.clear(); m.leaves.clear();
+        m.lazy = true; m.pu = m.pv = -1; m.pi = m.pj = m.pl = m.pafter = 0; m.prb = -1; m.prev = m.pvar = false;
+        const double* D = I.dist.data();
+        const size_t N = I.size();
+        auto dd = [&](int a, int b) { return D[(size_t)a * N + b]; };
+        auto feasible = [&](int d, double c, double q, double sv) { return q <= I.capacity[d] + EPS && c + sv <= I.maxDuration[d] + EPS; };
+        const int u = rng.randrange(I.n), ra = where[u], i = pos[u];
+        const WR& A = R[ra];
+        const std::vector<int>& an = A.nodes;
+        const int LA = (int)an.size();
+        const int dnA = I.n + A.d;
+        const Kind kind = kinds[rng.randrange((int)kinds.size())];
+        m.kind = kind; m.ra = ra; m.pu = u; m.pi = i;
+        const int pA = i > 0 ? an[i - 1] : dnA;
+        if (kind == K_NEWROUTE) {                                       // open a new route at one of the two nearest depots
+            if (LA < 2) return false;
+            int d = 0;
+            if (I.t > 1) {
+                std::vector<int> order(I.t);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return I.d(u, I.n + a) < I.d(u, I.n + b); });
+                d = order[rng.randrange(std::min(2, I.t))];
+            } else rng.randrange(std::min(2, I.t));
+            if (cnt[d] >= I.fleet[d]) return false;
+            const int nA = i + 1 < LA ? an[i + 1] : dnA;
+            const double ca = A.cost - dd(pA, u) - dd(u, nA) + dd(pA, nA);
+            const double cb = dd(I.n + d, u) + dd(u, I.n + d);
+            if (!feasible(A.d, ca, A.load - I.demand[u], A.svc - I.service[u]) || !feasible(d, cb, I.demand[u], I.service[u])) return false;
+            m.d = d;
+            m.rb = -1;
+            m.delta = ca + cb - A.cost;
+            return true;
+        }
+        const std::vector<int>& neigh = ctx_.nbrs[u];
+        if (neigh.empty()) return false;
+        const int v = neigh[rng.randrange((int)neigh.size())], rb = where[v], j = pos[v];
+        const WR& B = R[rb];
+        const std::vector<int>& bn = B.nodes;
+        const int LB = (int)bn.size();
+        const int dnB = I.n + B.d;
+        m.rb = rb; m.pv = v; m.pj = j; m.prb = rb;
+        double ca, cb = 0, qa, sa, qb = 0, sb = 0;
+        if (kind == K_RELOCATE || kind == K_OROPT) {
+            const int l = kind == K_RELOCATE ? 1 : 2 + rng.randrange(2);
+            if (i + l > LA) return false;
+            const bool rev = l > 1 && rng.random() < 0.5;
+            const int after = rng.random() < 0.5 ? 1 : 0;
+            m.pl = l; m.prev = rev; m.pafter = after;
+            const int first = an[i], last = an[i + l - 1], nA = i + l < LA ? an[i + l] : dnA;
+            const double segInt = A.pc[i + l - 1] - A.pc[i], segQ = A.pq[i + l] - A.pq[i], segS = A.ps[i + l] - A.ps[i];
+            const int sFirst = rev ? last : first, sLast = rev ? first : last;
+            if (rb == ra) {
+                if (j >= i && j < i + l) return false;
+                const int jj = j > i ? j - l : j, p = jj + after, Lr = LA - l;
+                auto rest = [&](int k) { return k < i ? an[k] : an[k + l]; };
+                const int pb = p > 0 ? rest(p - 1) : dnA, nb = p < Lr ? rest(p) : dnA;
+                const double crest = A.cost - dd(pA, first) - segInt - dd(last, nA) + dd(pA, nA);
+                ca = crest - dd(pb, nb) + dd(pb, sFirst) + segInt + dd(sLast, nb);
+                qa = A.load; sa = A.svc;
+                m.rb = -1;
+            } else {
+                ca = LA == l ? 0.0 : A.cost - dd(pA, first) - segInt - dd(last, nA) + dd(pA, nA);
+                qa = A.load - segQ; sa = A.svc - segS;
+                const int p = j + after;
+                const int pb = p > 0 ? bn[p - 1] : dnB, nb = p < LB ? bn[p] : dnB;
+                cb = B.cost - dd(pb, nb) + dd(pb, sFirst) + segInt + dd(sLast, nb);
+                qb = B.load + segQ; sb = B.svc + segS;
+            }
+        } else if (kind == K_SWAP) {
+            if (rb == ra) {
+                if (i == j) return false;
+                const int a = std::min(i, j), b = std::max(i, j);
+                const int xa = an[a], xb = an[b];
+                const int pa = a > 0 ? an[a - 1] : dnA, nb = b + 1 < LA ? an[b + 1] : dnA;
+                if (b == a + 1) ca = A.cost - dd(pa, xa) - dd(xb, nb) + dd(pa, xb) + dd(xa, nb);
+                else {
+                    const int na_ = an[a + 1], pb = an[b - 1];
+                    ca = A.cost - dd(pa, xa) - dd(xa, na_) - dd(pb, xb) - dd(xb, nb) + dd(pa, xb) + dd(xb, na_) + dd(pb, xa) + dd(xa, nb);
+                }
+                qa = A.load; sa = A.svc;
+                m.rb = -1;
+            } else {
+                const int nA = i + 1 < LA ? an[i + 1] : dnA;
+                const int pB = j > 0 ? bn[j - 1] : dnB, nB = j + 1 < LB ? bn[j + 1] : dnB;
+                ca = A.cost - dd(pA, u) - dd(u, nA) + dd(pA, v) + dd(v, nA);
+                cb = B.cost - dd(pB, v) - dd(v, nB) + dd(pB, u) + dd(u, nB);
+                qa = A.load - I.demand[u] + I.demand[v]; sa = A.svc - I.service[u] + I.service[v];
+                qb = B.load - I.demand[v] + I.demand[u]; sb = B.svc - I.service[v] + I.service[u];
+            }
+        } else if (kind == K_TWOOPT) {
+            if (rb != ra || i == j) return false;
+            const int lo = std::min(i, j), hi = std::max(i, j);
+            if (hi - lo < 2) return false;
+            const int nx = hi + 1 < LA ? an[hi + 1] : dnA;
+            ca = A.cost - dd(an[lo], an[lo + 1]) - dd(an[hi], nx) + dd(an[lo], an[hi]) + dd(an[lo + 1], nx);
+            qa = A.load; sa = A.svc;
+            m.rb = -1;
+        } else {                                                        // K_TWOOPTSTAR: exchange the tails of two routes
+            if (rb == ra) return false;
+            const bool var = A.d == B.d && rng.random() < 0.5;
+            m.pvar = var;
+            const double tailAint = LA - 1 > i + 1 ? A.pc[LA - 1] - A.pc[i + 1] : 0.0, tailBint = LB - 1 > j + 1 ? B.pc[LB - 1] - B.pc[j + 1] : 0.0;
+            const double qAt = A.load - A.pq[i + 1], sAt = A.svc - A.ps[i + 1], qBt = B.load - B.pq[j + 1], sBt = B.svc - B.ps[j + 1];
+            const bool aTail = i + 1 < LA, bTail = j + 1 < LB;
+            if (!var) {
+                ca = A.pc[i] + (bTail ? dd(an[i], bn[j + 1]) + tailBint + dd(bn[LB - 1], dnA) : dd(an[i], dnA));
+                cb = B.pc[j] + (aTail ? dd(bn[j], an[i + 1]) + tailAint + dd(an[LA - 1], dnB) : dd(bn[j], dnB));
+                qa = A.pq[i + 1] + qBt; sa = A.ps[i + 1] + sBt;
+                qb = B.pq[j + 1] + qAt; sb = B.ps[j + 1] + sAt;
+            } else {
+                ca = A.pc[i] + dd(an[i], bn[j]) + (B.pc[j] - dd(dnB, bn[0])) + dd(bn[0], dnA);
+                if (aTail) cb = dd(dnB, an[LA - 1]) + tailAint + (bTail ? dd(an[i + 1], bn[j + 1]) + tailBint + dd(bn[LB - 1], dnB) : dd(an[i + 1], dnB));
+                else cb = bTail ? dd(dnB, bn[j + 1]) + tailBint + dd(bn[LB - 1], dnB) : 0.0;
+                qa = A.pq[i + 1] + B.pq[j + 1]; sa = A.ps[i + 1] + B.ps[j + 1];
+                qb = qAt + qBt; sb = sAt + sBt;
+            }
+        }
+        if (!feasible(A.d, ca, qa, sa)) return false;
+        if (m.rb >= 0 && !feasible(B.d, cb, qb, sb)) return false;
+        m.delta = ca + cb - A.cost - (m.rb >= 0 ? R[m.rb].cost : 0.0);
+        return true;
+    }
+
+    void applyFull(const Cand& m) {
         if (m.kind == K_NEWROUTE) {
             setRoute(m.ra, m.na);
             int slot;
@@ -263,11 +479,23 @@ public:
 
 private:
     const LSContext& ctx_;
+    bool fast_ = false;
 
     void refresh(WR& w) {
         w.cost = w.nodes.empty() ? 0.0 : tourCost(I, I.n + w.d, w.nodes);
         w.load = w.svc = 0;
         for (int c : w.nodes) { w.load += I.demand[c]; w.svc += I.service[c]; }
+        if (fast_) {
+            const size_t L = w.nodes.size();
+            w.pc.assign(L, 0.0); w.pq.assign(L + 1, 0.0); w.ps.assign(L + 1, 0.0);
+            double run = 0;
+            for (size_t k = 0; k < L; k++) {
+                run += k == 0 ? I.d(I.n + w.d, w.nodes[0]) : I.d(w.nodes[k - 1], w.nodes[k]);
+                w.pc[k] = run;
+                w.pq[k + 1] = w.pq[k] + I.demand[w.nodes[k]];
+                w.ps[k + 1] = w.ps[k] + I.service[w.nodes[k]];
+            }
+        }
     }
     // cost of the route and feasibility (capacity, duration = travel + service) at depot d
     bool eval(int d, const std::vector<int>& nodes, double& c, double& q, double& s) const {
@@ -318,7 +546,7 @@ Result runSA(const Instance& I, const MethodOptions& o, const LSContext& ctx, co
     int it;
     for (it = 1; it <= iters; it++) {
         T.it = it;
-        if (w.randomMove(rng, KINDS_NEW, m)) {
+        if (w.move(rng, KINDS_NEW, m)) {
             bool take = m.delta <= 0;
             if (!take) {                                                // geometric cooling in `cycles` cycles, each reheated to reheat x the previous start
                 const int c = (it - 1) / len, k = (it - 1) - c * len;
@@ -840,7 +1068,7 @@ Result runWalkRule(const Instance& I, const MethodOptions& o, const LSContext& c
     int it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
-        if (w.randomMove(rng, KINDS_NEW, m)) {
+        if (w.move(rng, KINDS_NEW, m)) {
             const double left = 1.0 - (double)(it - 1) / o.iters;                    // the threshold / the band shrinks linearly to zero
             const bool take = recordToRecord ? cur + m.delta <= T.bestO * (1 + dev0 * left) + 1e-9 : m.delta <= th0 * avg * left;
             if (take) {
@@ -1569,6 +1797,41 @@ static Result runMethodImpl(const std::string& id, const Instance& inst, const M
     if (id == "scatter") return runScatter(inst, o, *ctx, init);
     if (id == "brkga" || id == "pso" || id == "de" || id == "rkrs") return runKeys(inst, o, *ctx, init, id);
     throw std::runtime_error("unknown method " + id);
+}
+
+int walkSelfCheck(const Instance& inst, int steps, unsigned long long seed, std::string* msg) {
+    LSContext ctx(inst, 12);
+    if (!ctx.intExact()) return -1;
+    Solution init = savings(inst);
+    Walk w1(ctx, init), w2(ctx, init);                           // w1 applies the original candidates, w2 the lazy ones
+    PyRandom rng(seed), acc(seed + 7);
+    int bad = 0;
+    auto note = [&](int step, const std::string& what) {
+        if (bad++ == 0 && msg) *msg = "step " + std::to_string(step) + ": " + what;
+    };
+    for (int step = 0; step < steps; step++) {
+        PyRandom ra = rng, rb = rng;
+        Cand m1, m2;
+        const bool r1 = w1.randomMove(ra, KINDS_NEW, m1);
+        const bool r2 = w2.randomMoveFast(rb, KINDS_NEW, m2);
+        rng = ra;
+        if (ra.random() != rb.random()) { note(step, "random streams diverged"); return bad; }
+        if (r1 != r2) { note(step, "feasibility differs"); if (bad) return bad; }
+        if (!r1) continue;
+        if (std::memcmp(&m1.delta, &m2.delta, sizeof(double)) != 0) { note(step, "delta " + std::to_string(m1.delta) + " vs " + std::to_string(m2.delta) + " kind " + std::to_string((int)m1.kind)); return bad; }
+        Cand f = m2;
+        w2.materialize(f);
+        if (m1.kind != f.kind || m1.ra != f.ra || m1.rb != f.rb || m1.d != f.d || m1.na != f.na || m1.nb != f.nb || m1.puts != f.puts || m1.leaves != f.leaves) {
+            note(step, "route lists differ, kind " + std::to_string((int)m1.kind)); return bad;
+        }
+        if (m1.delta <= 0 || acc.random() < 0.3) {              // accept downhill moves and some uphill ones to keep the state moving
+            w1.apply(m1);
+            w2.apply(m2);
+            const Solution s1 = w1.toSolution(), s2 = w2.toSolution();
+            if (s1.routes != s2.routes || s1.depots != s2.depots) { note(step, "states diverged after apply"); return bad; }
+        }
+    }
+    return bad;
 }
 
 }  // namespace vrp

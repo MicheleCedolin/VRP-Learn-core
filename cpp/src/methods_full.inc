@@ -851,7 +851,7 @@ Result runSaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
     Cand m;
     double dmax = 0, dmin = INF;
     for (int k = 0; k < 5000; k++)
-        if (w.randomMove(rng, KINDS_NEW, m) && m.delta > 1e-9) { dmax = std::max(dmax, m.delta); dmin = std::min(dmin, m.delta); }
+        if (w.move(rng, KINDS_NEW, m) && m.delta > 1e-9) { dmax = std::max(dmax, m.delta); dmin = std::min(dmin, m.delta); }
     if (dmax <= 0) { dmax = 1; dmin = 0.01; }
     dmin = std::max(dmin, std::min(dmax, par(o, "tfloor", 0.002) * w.cost / (I.n + init.nRoutes())));   // not below 0.2 % of an average arc
     const double Ts = dmax, Tf = dmin, beta = (Ts - Tf) / (std::max(1, o.iters) * Ts * Tf);
@@ -861,7 +861,7 @@ Result runSaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         bool taken = false;
-        if (w.randomMove(rng, KINDS_NEW, m) && (m.delta <= 0 || rng.random() < std::exp(-m.delta / temp))) {
+        if (w.move(rng, KINDS_NEW, m) && (m.delta <= 0 || rng.random() < std::exp(-m.delta / temp))) {
             w.apply(m);
             cur += m.delta;
             taken = true;
@@ -899,7 +899,7 @@ Result runTaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
     Cand m;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
-        if (w.randomMove(rng, KINDS_NEW, m) && m.delta <= th) {
+        if (w.move(rng, KINDS_NEW, m) && m.delta <= th) {
             w.apply(m);
             cur += m.delta;
             if (std::fabs(m.delta) > 1e-12) accepted++;

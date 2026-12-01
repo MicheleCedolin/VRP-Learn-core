@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <unordered_map>
@@ -55,6 +56,24 @@ LSContext::LSContext(const Instance& I, int kk) : inst(I) {
         });
         nbrs[i].assign(idx.begin(), idx.begin() + k);
     }
+}
+
+bool LSContext::intExact() const {
+    if (intExactCache_ >= 0) return intExactCache_ == 1;
+    const int N = inst.size();
+    bool ok = true;
+    double mx = 0;
+    for (int a = 0; a < N && ok; a++)
+        for (int b = 0; b < N; b++) {
+            const double x = inst.d(a, b);
+            if (!(x == std::floor(x)) || x < 0 || x != inst.d(b, a)) { ok = false; break; }
+            mx = std::max(mx, x);
+        }
+    for (double q : inst.demand) if (!(q == std::floor(q)) || q < 0) ok = false;
+    for (double q : inst.service) if (!(q == std::floor(q)) || q < 0) ok = false;
+    if (ok && !(mx * 4.0 * (double)N < 4.0e15)) ok = false;
+    intExactCache_ = ok ? 1 : 0;
+    return ok;
 }
 
 void LSContext::ensureAdjacency() {
@@ -273,6 +292,12 @@ std::vector<RouteData*> LSState::apply(const Move& m) {
 
 // ---- candidate generation for one customer pair (u, v) -----------------------------------------
 void LSState::bestPair(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best) {
+    static const bool ref = std::getenv("VRP_LS_REF") != nullptr;      // VRP_LS_REF=1: the original generic evaluation (bit-identical results)
+    if (ref) bestPairRef(u, v, ops, relocLen, swapLen, best);
+    else bestPairFast(u, v, ops, relocLen, swapLen, best);
+}
+
+void LSState::bestPairRef(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best) {
     RouteData* A = where_[u];
     RouteData* B = where_[v];
     const int i = pos_[u], j = pos_[v];
@@ -364,6 +389,183 @@ void LSState::bestPair(int u, int v, OpSet ops, int relocLen, int swapLen, Move&
     }
 }
 
+// ---- bestPairFast: the same candidates, in the same order, with the same floating-point operations as bestPair, but the route
+// sides that several candidates share (prefixes of A and B, the A side of a relocate) are accumulated once.  Each accumulator
+// performs exactly the operations of eval() for the piece sequence it represents, so every delta is bit-identical.
+namespace {
+struct Acc { int prev; double cost, q, s; int cnt; };
+inline Acc accStart(int dn) { return Acc{dn, 0.0, 0.0, 0.0, 0}; }
+inline void accAdd(Acc& a, const double* D, size_t N, const RouteData* R, int i, int j, bool rev) {
+    if (j <= i) return;
+    const std::vector<int>& nd = R->nodes;
+    int first, last;
+    if (rev) { first = nd[j - 1]; last = nd[i]; }
+    else { first = nd[i]; last = nd[j - 1]; }
+    a.cost += D[a.prev * N + first] + R->ce[j] - R->ce[i + 1];
+    a.prev = last;
+    a.q += R->cq[j] - R->cq[i];
+    a.s += R->cs[j] - R->cs[i];
+    a.cnt += j - i;
+}
+inline double accEnd(const Acc& a, const double* D, size_t N, int dn) { return a.cost + D[a.prev * N + dn]; }
+}  // namespace
+
+void LSState::bestPairFast(int u, int v, OpSet ops, int relocLen, int swapLen, Move& best) {
+    RouteData* A = where_[u];
+    RouteData* B = where_[v];
+    const int i = pos_[u], j = pos_[v];
+    const int LA = (int)A->nodes.size(), LB = (int)B->nodes.size();
+    const double* D = inst_.dist.data();
+    const size_t N = inst_.size();
+
+    auto commit = [&](Op op, double delta, RouteData* R1, const Pieces& p1, RouteData* R2, const Pieces& p2) {
+        if (admissible) {
+            Move c;
+            c.op = op; c.A = R1; c.B = R2; c.pa = p1; c.pb = p2; c.delta = delta; c.valid = true;
+            if (!admissible(c)) return;
+        }
+        best.op = op; best.A = R1; best.B = R2; best.pa = p1; best.pb = p2; best.delta = delta; best.valid = true;
+    };
+
+    if (A == B) {
+        double pen0 = 0;
+        if (soft_) pen0 = softPen(A->d, A->load, A->cost + A->svc);
+        // finishes one single-route candidate (delta1): mk() builds the pieces only when the candidate becomes the best
+        auto cand1 = [&](Op op, const Acc& x, auto&& mk) {
+            const double ca = accEnd(x, D, N, A->dn), qa = x.q, sa = x.s;
+            double dl;
+            if (soft_) dl = ca - A->cost + softPen(A->d, qa, ca + sa) - pen0;
+            else {
+                if (qa > inst_.capacity[A->d] + EPS || ca + sa > inst_.maxDuration[A->d] + EPS) return;
+                dl = ca - A->cost;
+            }
+            if (dl < best.delta) { Pieces pa; mk(pa); commit(op, dl, A, pa, A, Pieces()); }
+        };
+        if ((ops & opBit(OP_TWO_OPT)) && i != j) {
+            int lo = std::min(i, j), hi = std::max(i, j);
+            if (hi - lo >= 2) {
+                Acc x = accStart(A->dn);
+                accAdd(x, D, N, A, 0, lo + 1, false); accAdd(x, D, N, A, lo + 1, hi + 1, true); accAdd(x, D, N, A, hi + 1, LA, false);
+                cand1(OP_TWO_OPT, x, [&](Pieces& pa) { pa.add(A, 0, lo + 1, false); pa.add(A, lo + 1, hi + 1, true); pa.add(A, hi + 1, LA, false); });
+            }
+        }
+        if (ops & opBit(OP_OR_OPT)) {
+            Acc pre0 = accStart(A->dn);                                  // A[0, i) (v after the segment)
+            accAdd(pre0, D, N, A, 0, i, false);
+            Acc preJ = accStart(A->dn), preJ1 = accStart(A->dn);         // A[0, j) and A[0, j + 1) (v before the segment)
+            accAdd(preJ, D, N, A, 0, j, false);
+            accAdd(preJ1, D, N, A, 0, j + 1, false);
+            for (int l = 1; l <= 3; l++) {
+                if (i + l > LA) break;
+                if (i <= j && j < i + l) continue;
+                for (int rv = 0; rv < (l > 1 ? 2 : 1); rv++) {
+                    bool rev = rv == 1;
+                    for (int p : {j, j + 1}) {
+                        if (j > i) {
+                            Acc x = pre0;
+                            accAdd(x, D, N, A, i + l, p, false); accAdd(x, D, N, A, i, i + l, rev); accAdd(x, D, N, A, p, LA, false);
+                            cand1(OP_OR_OPT, x, [&](Pieces& pa) { pa.add(A, 0, i, false); pa.add(A, i + l, p, false); pa.add(A, i, i + l, rev); pa.add(A, p, LA, false); });
+                        } else {
+                            Acc x = (p == j) ? preJ : preJ1;
+                            accAdd(x, D, N, A, i, i + l, rev); accAdd(x, D, N, A, p, i, false); accAdd(x, D, N, A, i + l, LA, false);
+                            cand1(OP_OR_OPT, x, [&](Pieces& pa) { pa.add(A, 0, p, false); pa.add(A, i, i + l, rev); pa.add(A, p, i, false); pa.add(A, i + l, LA, false); });
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // ---- inter-route ----------------------------------------------------------------------------
+    const int dA = A->d, dB = B->d;
+    double penA0 = 0, penB0 = 0;
+    if (soft_) { penA0 = softPen(dA, A->load, A->cost + A->svc); penB0 = softPen(dB, B->load, B->cost + B->svc); }
+    Acc PA0 = accStart(A->dn), PA1 = accStart(A->dn), PB0 = accStart(B->dn), PB1 = accStart(B->dn);   // A[0,i) A[0,i+1) B[0,j) B[0,j+1)
+    accAdd(PA0, D, N, A, 0, i, false); accAdd(PA1, D, N, A, 0, i + 1, false);
+    accAdd(PB0, D, N, B, 0, j, false); accAdd(PB1, D, N, B, 0, j + 1, false);
+
+    // finishes one two-route candidate (delta2); xa is final except for the depot return, bb() builds the B side lazily (hard mode
+    // rejects on A before touching B, as delta2 does)
+    auto cand2 = [&](Op op, const Acc& xa, auto&& bb, auto&& mk) {
+        const double ca = accEnd(xa, D, N, A->dn), qa = xa.q, sa = xa.s;
+        const int na = xa.cnt;
+        if (!soft_ && (qa > inst_.capacity[dA] + EPS || ca + sa > inst_.maxDuration[dA] + EPS)) return;
+        const Acc xb = bb();
+        const double cb = accEnd(xb, D, N, B->dn), qb = xb.q, sb = xb.s;
+        const int nb = xb.cnt;
+        double delta;
+        if (soft_) {
+            delta = ca + cb - A->cost - B->cost + softPen(dA, qa, ca + sa) + softPen(dB, qb, cb + sb) - penA0 - penB0;
+        } else {
+            if (qb > inst_.capacity[dB] + EPS || cb + sb > inst_.maxDuration[dB] + EPS) return;
+            delta = ca + cb - A->cost - B->cost;
+        }
+        if ((na == 0 && !A->nodes.empty()) || (nb > 0 && B->nodes.empty())) delta += fleetPen(A, na, B, nb);
+        if (delta < best.delta) { Pieces pa, pb; mk(pa, pb); commit(op, delta, A, pa, B, pb); }
+    };
+
+    if (ops & opBit(OP_RELOCATE)) {
+        for (int l = 1; l <= relocLen; l++) {
+            if (i + l > LA) break;
+            Acc XA = PA0;
+            accAdd(XA, D, N, A, i + l, LA, false);
+            for (int rv = 0; rv < (l > 1 ? 2 : 1); rv++) {
+                bool rev = rv == 1;
+                for (int p : {j, j + 1}) {
+                    cand2(OP_RELOCATE, XA,
+                          [&]() { Acc x = (p == j) ? PB0 : PB1; accAdd(x, D, N, A, i, i + l, rev); accAdd(x, D, N, B, p, LB, false); return x; },
+                          [&](Pieces& pa, Pieces& pb) {
+                              pa.add(A, 0, i, false); pa.add(A, i + l, LA, false);
+                              pb.add(B, 0, p, false); pb.add(A, i, i + l, rev); pb.add(B, p, LB, false);
+                          });
+                }
+            }
+        }
+    }
+    if (ops & opBit(OP_SWAP)) {
+        for (int l1 = 1; l1 <= swapLen; l1++) {
+            if (i + l1 > LA) break;
+            for (int l2 = 1; l2 <= swapLen; l2++) {
+                if (j + l2 > LB) break;
+                for (int rv = 0; rv < ((l1 > 1 || l2 > 1) ? 2 : 1); rv++) {
+                    bool rev = rv == 1;
+                    Acc xa = PA0;
+                    accAdd(xa, D, N, B, j, j + l2, rev); accAdd(xa, D, N, A, i + l1, LA, false);
+                    cand2(OP_SWAP, xa,
+                          [&]() { Acc x = PB0; accAdd(x, D, N, A, i, i + l1, rev); accAdd(x, D, N, B, j + l2, LB, false); return x; },
+                          [&](Pieces& pa, Pieces& pb) {
+                              pa.add(A, 0, i, false); pa.add(B, j, j + l2, rev); pa.add(A, i + l1, LA, false);
+                              pb.add(B, 0, j, false); pb.add(A, i, i + l1, rev); pb.add(B, j + l2, LB, false);
+                          });
+                }
+            }
+        }
+    }
+    if (ops & opBit(OP_TWO_OPT_STAR)) {
+        {
+            Acc xa = PA1;
+            accAdd(xa, D, N, B, j + 1, LB, false);
+            cand2(OP_TWO_OPT_STAR, xa,
+                  [&]() { Acc x = PB1; accAdd(x, D, N, A, i + 1, LA, false); return x; },
+                  [&](Pieces& pa, Pieces& pb) {
+                      pa.add(A, 0, i + 1, false); pa.add(B, j + 1, LB, false);
+                      pb.add(B, 0, j + 1, false); pb.add(A, i + 1, LA, false);
+                  });
+        }
+        if (A->d == B->d) {
+            Acc xa = PA1;
+            accAdd(xa, D, N, B, 0, j + 1, true);
+            cand2(OP_TWO_OPT_STAR, xa,
+                  [&]() { Acc x = accStart(B->dn); accAdd(x, D, N, A, i + 1, LA, true); accAdd(x, D, N, B, j + 1, LB, false); return x; },
+                  [&](Pieces& qa, Pieces& qb) {
+                      qa.add(A, 0, i + 1, false); qa.add(B, 0, j + 1, true);
+                      qb.add(A, i + 1, LA, true); qb.add(B, j + 1, LB, false);
+                  });
+        }
+    }
+}
+
 void LSState::newRouteMove(int u, int relocLen, Move& best) {
     RouteData* A = where_[u];
     const int i = pos_[u], LA = (int)A->nodes.size(), n = inst_.n;
@@ -408,6 +610,12 @@ std::vector<Cand> top3(const Instance& I, int c, const RouteData* R) {
 }  // namespace
 
 void LSState::swapStar(RouteData* A, RouteData* B, Move& best) const {
+    static const bool ref = std::getenv("VRP_LS_REF") != nullptr;
+    if (ref) swapStarRef(A, B, best);
+    else swapStarFast(A, B, best);
+}
+
+void LSState::swapStarRef(RouteData* A, RouteData* B, Move& best) const {
     const Instance& I = inst_;
     const std::vector<int>& an = A->nodes;
     const std::vector<int>& bn = B->nodes;
@@ -453,6 +661,91 @@ void LSState::swapStar(RouteData* A, RouteData* B, Move& best) const {
             if (delta < best.delta) {
                 best.op = OP_SWAP_STAR; best.A = A; best.B = B; best.delta = delta; best.valid = true;
                 best.ss[0] = i; best.ss[1] = j; best.ss[2] = insA.second; best.ss[3] = insB.second;
+            }
+        }
+    }
+}
+
+// ---- swapStarFast: SWAP* with the same arithmetic and the same candidate order as swapStarRef, without the per-customer vectors
+namespace {
+struct Top3 { double c[3]; int p[3]; int n; };
+inline void top3Fast(const Instance& I, int c, const RouteData* R, Top3& t) {
+    t.n = 0;
+    int prev = R->dn;
+    const int L = (int)R->nodes.size();
+    for (int p = 0; p <= L; p++) {
+        int nxt = p < L ? R->nodes[p] : R->dn;
+        const double dl = I.d(prev, c) + I.d(c, nxt) - I.d(prev, nxt);
+        prev = nxt;
+        // insertion into the three smallest (cost, position) pairs, the order of std::pair<double,int>
+        int k = t.n;
+        if (k == 3) {
+            if (!(dl < t.c[2] || (dl == t.c[2] && p < t.p[2]))) continue;
+            k = 2;
+        } else t.n++;
+        while (k > 0 && (dl < t.c[k - 1] || (dl == t.c[k - 1] && p < t.p[k - 1]))) { t.c[k] = t.c[k - 1]; t.p[k] = t.p[k - 1]; k--; }
+        t.c[k] = dl; t.p[k] = p;
+    }
+}
+struct Cand4 {
+    double c[4]; int p[4]; int n = 0;
+    void add(double cost, int pos) {
+        int k = n++;
+        while (k > 0 && (cost < c[k - 1] || (cost == c[k - 1] && pos < p[k - 1]))) { c[k] = c[k - 1]; p[k] = p[k - 1]; k--; }
+        c[k] = cost; p[k] = pos;
+    }
+};
+}  // namespace
+
+void LSState::swapStarFast(RouteData* A, RouteData* B, Move& best) const {
+    const Instance& I = inst_;
+    const std::vector<int>& an = A->nodes;
+    const std::vector<int>& bn = B->nodes;
+    const int LA = (int)an.size(), LB = (int)bn.size();
+    thread_local std::vector<Top3> topB, topA;
+    topB.resize(LA); topA.resize(LB);
+    for (int i = 0; i < LA; i++) top3Fast(I, an[i], B, topB[i]);        // insertion of A's customers into B
+    for (int j = 0; j < LB; j++) top3Fast(I, bn[j], A, topA[j]);        // insertion of B's customers into A
+    best = Move();
+    best.delta = -EPS;
+    for (int i = 0; i < LA; i++) {
+        int u = an[i];
+        int pu = i ? an[i - 1] : A->dn;
+        int nu = i + 1 < LA ? an[i + 1] : A->dn;
+        double remA = I.d(pu, nu) - I.d(pu, u) - I.d(u, nu);
+        for (int j = 0; j < LB; j++) {
+            int v = bn[j];
+            if (A->load - I.demand[u] + I.demand[v] > I.capacity[A->d] + EPS) continue;
+            if (B->load - I.demand[v] + I.demand[u] > I.capacity[B->d] + EPS) continue;
+            int pv = j ? bn[j - 1] : B->dn;
+            int nv = j + 1 < LB ? bn[j + 1] : B->dn;
+            double remB = I.d(pv, nv) - I.d(pv, v) - I.d(v, nv);
+            Cand4 cands;
+            cands.add(I.d(pu, v) + I.d(v, nu) - I.d(pu, nu), i);
+            const Top3& ta = topA[j];
+            for (int k = 0; k < ta.n; k++) if (ta.p[k] != i && ta.p[k] != i + 1) cands.add(ta.c[k], ta.p[k]);
+            bool okA = false;
+            double insAc = 0; int insAp = 0;
+            for (int k = 0; k < cands.n; k++) {
+                double cA = A->cost + remA + cands.c[k];
+                if (cA + A->svc - I.service[u] + I.service[v] <= I.maxDuration[A->d] + EPS) { insAc = cands.c[k]; insAp = cands.p[k]; okA = true; break; }
+            }
+            if (!okA) continue;
+            Cand4 candsB;
+            candsB.add(I.d(pv, u) + I.d(u, nv) - I.d(pv, nv), j);
+            const Top3& tb = topB[i];
+            for (int k = 0; k < tb.n; k++) if (tb.p[k] != j && tb.p[k] != j + 1) candsB.add(tb.c[k], tb.p[k]);
+            bool okB = false;
+            double insBc = 0; int insBp = 0;
+            for (int k = 0; k < candsB.n; k++) {
+                double cB = B->cost + remB + candsB.c[k];
+                if (cB + B->svc - I.service[v] + I.service[u] <= I.maxDuration[B->d] + EPS) { insBc = candsB.c[k]; insBp = candsB.p[k]; okB = true; break; }
+            }
+            if (!okB) continue;
+            double delta = remA + insAc + remB + insBc;
+            if (delta < best.delta) {
+                best.op = OP_SWAP_STAR; best.A = A; best.B = B; best.delta = delta; best.valid = true;
+                best.ss[0] = i; best.ss[1] = j; best.ss[2] = insAp; best.ss[3] = insBp;
             }
         }
     }
