@@ -284,7 +284,8 @@ void expMeta(int iters, int seeds) {
 
 // Equal-time comparison: a short timing probe sets the iteration budget of each method (the schedules of SA, ALNS and SISR depend on
 // the number of iterations), then every method runs that many iterations with the same seeds.  The iteration budget is written to the CSV.
-int calibrated(const std::string& id, const Instance& inst, double seconds) {
+constexpr double kIterCap = 4e18;                           // largest iteration budget (far above any real run; keeps the cast to 64 bit defined)
+iter_t calibrated(const std::string& id, const Instance& inst, double seconds) {
     const double probe = std::min(0.4, std::max(0.1, seconds / 5));
     double it = 0, sec = 0;
     if (id == "sisr") {
@@ -294,7 +295,7 @@ int calibrated(const std::string& id, const Instance& inst, double seconds) {
     } else {
         MethodOptions o; o.iters = 100000000; o.timeLimit = probe; Result r = runMethod(id, inst, o); it = r.iters; sec = r.seconds;
     }
-    return std::max(10, (int)(it / std::max(sec, 1e-3) * seconds));
+    return (iter_t)std::max(10.0, std::min(kIterCap, it / std::max(sec, 1e-3) * seconds));
 }
 
 void expMethods(double seconds, int seeds) {
@@ -307,7 +308,7 @@ void expMethods(double seconds, int seeds) {
         if (!wanted(name)) continue;
         Instance inst = loadBenchmark(name);
         for (const auto& id : ids) {
-            const int iters = calibrated(id, inst, seconds);
+            const iter_t iters = calibrated(id, inst, seconds);
             for (int seed = 0; seed < seeds; seed++) {
                 const double t0 = now();
                 Result r;
@@ -354,7 +355,7 @@ std::string paramsText(const std::map<std::string, double>& p) {   // "name=valu
 OpSet excludedOps = 0;                                             // --without: operators switched off in every descent (ablation)
 std::string excludedNames;
 
-Result runAny(const std::string& id, const Instance& inst, int iters, unsigned long long seed, double timeLimit, double target = 0,
+Result runAny(const std::string& id, const Instance& inst, iter_t iters, unsigned long long seed, double timeLimit, double target = 0,
               const Solution* init = nullptr) {
     if (id == "ils" && excludedOps) {                                // the compact ILS takes its operators as a list of names
         IlsOptions o; o.iters = iters; o.seed = seed; o.timeLimit = timeLimit; o.target = target; o.init = init; o.preset = inst.t > 1 ? "full" : "hgs";
@@ -416,15 +417,15 @@ Solution commonStart(const Instance& inst, bool repair, bool* repaired) {
 
 // iterations that take about `seconds`: the rate is measured between a short and a longer run of the same trajectory, so the
 // start-up of population methods (initial population, first descents) is not mistaken for the steady-state cost of an iteration
-int calibrateIters(const std::string& id, const Instance& inst, double seconds) {
+iter_t calibrateIters(const std::string& id, const Instance& inst, double seconds) {
     const double p = std::min(0.5, std::max(0.1, seconds / 8));
-    const int huge = 1000000000;
+    const iter_t huge = 1000000000;
     Result a = runAny(id, inst, huge, 12345, p), b = runAny(id, inst, huge, 12345, 3 * p);
     double rate;                                                   // iterations per second
     if (b.iters > a.iters && b.seconds > a.seconds + 1e-6) rate = (b.iters - a.iters) / (b.seconds - a.seconds);
     else rate = b.iters / std::max(b.seconds, 1e-6);
     const double it = a.seconds < seconds ? a.iters + rate * (seconds - a.seconds) : rate * seconds;
-    return (int)std::max(10.0, std::min(1.9e9, it));
+    return (iter_t)std::max(10.0, std::min(kIterCap, it));
 }
 
 std::string baseName(const std::string& path) {
@@ -489,7 +490,7 @@ int expBench(const BenchArgs& A) {
     for (const auto& id : ids)
         if (std::find(allMethods().begin(), allMethods().end(), id) == allMethods().end()) throw std::runtime_error("unknown method " + id);
 
-    std::map<std::string, int> budget;                             // "instance,method" -> iterations
+    std::map<std::string, iter_t> budget;                           // "instance,method" -> iterations
     if (!A.budgets.empty()) {
         std::ifstream f(A.budgets);
         if (!f) throw std::runtime_error("cannot read " + A.budgets);
@@ -498,7 +499,7 @@ int expBench(const BenchArgs& A) {
         while (std::getline(f, line)) {
             std::stringstream ss(line);
             std::string inst, m, sec, it;
-            if (std::getline(ss, inst, ',') && std::getline(ss, m, ',') && std::getline(ss, sec, ',') && std::getline(ss, it, ',')) budget[inst + "," + m] = std::stoi(it);
+            if (std::getline(ss, inst, ',') && std::getline(ss, m, ',') && std::getline(ss, sec, ',') && std::getline(ss, it, ',')) budget[inst + "," + m] = std::stoll(it);
         }
     }
     // Reference values: a CSV or TSV table with a header row.  Columns are found by name: instance | name;
@@ -543,7 +544,7 @@ int expBench(const BenchArgs& A) {
     // pilot run (a seed outside the study, no early stop) is timed; if it takes less than 0.95 or more than 1.05 of the planned time, the
     // budget is multiplied by planned / measured and checked again, at most R pilot runs.  The budget finally used is stored in
     // pilot_<tag>.csv (instance,method,budget_s,iters,pilot_runs,last_ratio), so a resumed job keeps it, and is the column `iters` of every run.
-    std::map<std::string, int> pilotIters;
+    std::map<std::string, iter_t> pilotIters;
     std::ofstream pilotOut;
     if (A.pilot > 0 && !A.calibrateOnly) {
         const std::string pp = outDir + "/pilot_" + A.tag + ".csv";
@@ -556,7 +557,7 @@ int expBench(const BenchArgs& A) {
                 std::stringstream ss(line);
                 std::string inst, m, sec, it, pr, ra;
                 if (std::getline(ss, inst, ',') && std::getline(ss, m, ',') && std::getline(ss, sec, ',') && std::getline(ss, it, ',') && std::getline(ss, pr, ',') && std::getline(ss, ra, ',')) {
-                    try { pilotIters[inst + "," + m] = std::stoi(it); } catch (const std::exception&) {}   // an incomplete last line is ignored
+                    try { pilotIters[inst + "," + m] = std::stoll(it); } catch (const std::exception&) {}   // an incomplete last line is ignored
                 }
             }
         }
@@ -651,7 +652,7 @@ int expBench(const BenchArgs& A) {
         const Solution start = commonStart(inst, A.feasibleStart, &startRepaired);
         if (startRepaired) std::printf("%s: the savings start exceeded the fleet; all methods start from a repaired solution (%.2f)\n", name.c_str(), start.cost(inst));
         for (const std::string& id : ids) {
-            int iters;
+            iter_t iters;
             const std::string key = name + "," + id;
             auto f = budget.find(key);
             auto pf = pilotIters.find(key);
@@ -668,21 +669,21 @@ int expBench(const BenchArgs& A) {
                     runAny(id, inst, iters, 7654321ULL, 0, 0.0, &start);               // seed outside the study, no early stop
                     ratio = (now() - t0) / secs;
                     runs++;
-                    std::printf("%s %s pilot %d: %d iterations, %.3f of the planned time\n", name.c_str(), id.c_str(), runs, iters, ratio);
+                    std::printf("%s %s pilot %d: %lld iterations, %.3f of the planned time\n", name.c_str(), id.c_str(), runs, (long long)iters, ratio);
                     std::fflush(stdout);
                     if (ratio >= 0.95 && ratio <= 1.05) break;
-                    iters = (int)std::max(10.0, std::min(1.9e9, iters / std::max(ratio, 1e-3)));
+                    iters = (iter_t)std::max(10.0, std::min(kIterCap, (double)iters / std::max(ratio, 1e-3)));
                 }
                 pilotIters[key] = iters;
-                std::snprintf(buf, sizeof buf, "%s,%s,%g,%d,%d,%.4f\n", name.c_str(), id.c_str(), secs, iters, runs, ratio);
+                std::snprintf(buf, sizeof buf, "%s,%s,%g,%lld,%d,%.4f\n", name.c_str(), id.c_str(), secs, (long long)iters, runs, ratio);
                 pilotOut << buf;
                 durable(pilotOut, outDir + "/pilot_" + A.tag + ".csv");
             }
             if (A.calibrateOnly) {
-                std::snprintf(buf, sizeof buf, "%s,%s,%g,%d\n", name.c_str(), id.c_str(), secs, iters);
+                std::snprintf(buf, sizeof buf, "%s,%s,%g,%lld\n", name.c_str(), id.c_str(), secs, (long long)iters);
                 out << buf;
                 durable(out, path);
-                std::printf("%s %s %d iterations for %g s\n", name.c_str(), id.c_str(), iters, secs);
+                std::printf("%s %s %lld iterations for %g s\n", name.c_str(), id.c_str(), (long long)iters, secs);
                 continue;
             }
             for (int s = A.seed0; s < A.seed0 + A.seeds; s++) {
@@ -696,8 +697,8 @@ int expBench(const BenchArgs& A) {
                 const HistoryEntry& h = r.history.back();
                 std::string refs, gaps;
                 if (ref) { std::snprintf(buf, sizeof buf, "%.6g", *ref); refs = buf; std::snprintf(buf, sizeof buf, "%.4f", 100.0 * (c / *ref - 1.0)); gaps = buf; }
-                std::snprintf(buf, sizeof buf, "%s,%d,%d,%s,%d,%g,%d,%.4f,%s,%s,%d,%.3f,%.3f,%d,%d", name.c_str(), inst.n, inst.t, id.c_str(), s, secs, iters, c,
-                              refs.c_str(), gaps.c_str(), r.best.nRoutes(), dt, h.seconds, h.iter, feas ? 1 : 0);
+                std::snprintf(buf, sizeof buf, "%s,%d,%d,%s,%d,%g,%lld,%.4f,%s,%s,%d,%.3f,%.3f,%lld,%d", name.c_str(), inst.n, inst.t, id.c_str(), s, secs, (long long)iters, c,
+                              refs.c_str(), gaps.c_str(), r.best.nRoutes(), dt, h.seconds, (long long)h.iter, feas ? 1 : 0);
                 std::string row = buf;                               // written last: the row marks the run as finished
                 // convergence profile: best cost after 1, 2, 5, ... 100 % of the run time of this run (the fractions of Vidal 2022)
                 for (double f : {0.01, 0.02, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50, 0.75, 1.0}) {
@@ -726,7 +727,7 @@ int expBench(const BenchArgs& A) {
                 if (opsOut.is_open()) { writeOps(opsOut, runKey, r); durable(opsOut, outDir + "/ops_" + A.tag + ".csv"); }
                 if (trace.is_open()) {
                     for (const HistoryEntry& e : r.history) {
-                        std::snprintf(buf, sizeof buf, "%s,%s,%d,%d,%.6f,%.4f\n", name.c_str(), id.c_str(), s, e.iter, e.seconds, e.cost);
+                        std::snprintf(buf, sizeof buf, "%s,%s,%d,%lld,%.6f,%.4f\n", name.c_str(), id.c_str(), s, (long long)e.iter, e.seconds, e.cost);
                         trace << buf;
                     }
                     durable(trace, outDir + "/trace_" + A.tag + ".csv");
@@ -756,7 +757,7 @@ struct RunArgs {
     std::string method, instance, out, round = "auto";
     unsigned long long seed = 0;
     double seconds = 0, stopAt = 0, tol = 0, per100 = 0;
-    int iters = -1;
+    iter_t iters = -1;
     bool feasibleStart = true;
 };
 
@@ -776,7 +777,7 @@ int expRun(const RunArgs& A) {
     bool repaired = false;
     const Solution start = commonStart(inst, A.feasibleStart, &repaired);
     const double budget = A.seconds > 0 ? A.seconds : inst.n * A.per100 / 100.0;
-    const int iters = A.iters >= 1 ? A.iters : calibrateIters(A.method, inst, budget);
+    const iter_t iters = A.iters >= 1 ? A.iters : calibrateIters(A.method, inst, budget);
     const double target = A.stopAt > 0 ? A.stopAt + A.tol : 0.0;
     Result r = runAny(A.method, inst, iters, A.seed, 0, target, &start);
     const bool feas = r.best.violations(inst).empty();
@@ -805,15 +806,15 @@ int expRun(const RunArgs& A) {
             if (r.opStats[k]) { std::snprintf(ob, sizeof ob, "%s,%ld,%.4f\n", opName(k), r.opStats[k], r.opGain[k]); g << ob; }
         std::ofstream f(A.out + ".trace.csv");
         f << "iter,seconds,cost\n";
-        for (const HistoryEntry& e : r.history) { std::snprintf(buf, sizeof buf, "%d,%.6f,%.6f\n", e.iter, e.seconds, e.cost); f << buf; }
+        for (const HistoryEntry& e : r.history) { std::snprintf(buf, sizeof buf, "%lld,%.6f,%.6f\n", (long long)e.iter, e.seconds, e.cost); f << buf; }
     }
     {
         std::ofstream f(A.out + ".json");
         std::snprintf(buf, sizeof buf,
-                      "{\"instance\":\"%s\",\"n\":%d,\"depots\":%d,\"method\":\"%s\",\"seed\":%llu,\"budget_s\":%g,\"iters_budget\":%d,\"iters\":%d,"
+                      "{\"instance\":\"%s\",\"n\":%d,\"depots\":%d,\"method\":\"%s\",\"seed\":%llu,\"budget_s\":%g,\"iters_budget\":%lld,\"iters\":%lld,"
                       "\"cost\":%.6f,\"routes\":%d,\"seconds\":%.3f,\"seconds_to_best\":%.3f,\"feasible\":%s,\"stop_at\":%g,\"reached_target\":%s,"
                       "\"start_repaired\":%s,\"rounded\":%s,\"tuned\":%s,\"params\":\"%s\"}\n",
-                      inst.name.c_str(), inst.n, inst.t, A.method.c_str(), A.seed, A.seconds, iters, r.iters, cost, r.best.nRoutes(), r.seconds,
+                      inst.name.c_str(), inst.n, inst.t, A.method.c_str(), A.seed, A.seconds, (long long)iters, (long long)r.iters, cost, r.best.nRoutes(), r.seconds,
                       r.history.back().seconds, feas ? "true" : "false", A.stopAt, r.reachedTarget ? "true" : "false", repaired ? "true" : "false",
                       inst.rounded ? "true" : "false", useTuned ? "true" : "false", paramsText(paramsFor(A.method)).c_str());
         f << buf;
@@ -843,7 +844,7 @@ int main(int argc, char** argv) {
         for (int a = 2; a < argc; a++) {
             std::string s = argv[a];
             auto next = [&]() { if (a + 1 >= argc) throw std::runtime_error("missing value after " + s); return std::string(argv[++a]); };
-            if (s == "--iters") { iters = std::stoi(next()); R.iters = iters; }
+            if (s == "--iters") { const long long v = std::stoll(next()); iters = (int)std::min<long long>(v, 2000000000LL); R.iters = v; }   // run: 64 bit; the table commands clip to 2e9
             else if (s == "--method") R.method = next();
             else if (s == "--instance") R.instance = next();
             else if (s == "--seed") R.seed = std::stoull(next());
