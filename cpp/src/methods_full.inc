@@ -24,6 +24,7 @@
 //   One iteration = one executed move.
 // ===========================================================================================
 Result runTabuFull(const Instance& I, const MethodOptions& o, LSContext& ctx, const Solution& init) {
+    if (o.iters > 2000000000LL) throw std::runtime_error("tabu-f keeps 32-bit iteration numbers in its tabu memory: at most 2e9 iterations");
     ctx.ensureAdjacency();
     PyRandom rng(o.seed);
     Tracker T(I, init, o.lamFleet, o.target);
@@ -81,7 +82,7 @@ Result runTabuFull(const Instance& I, const MethodOptions& o, LSContext& ctx, co
         if (b >= n) return R->dn == b && (st.posOf(a) == 0 || st.posOf(a) == (int)R->nodes.size() - 1);
         return st.routeOf(b) == R && std::abs(st.posOf(a) - st.posOf(b)) == 1;
     };
-    int it = 0;
+    iter_t it = 0;
     double curObj = 0;
     // arcs created by a route given as pieces: is any of them new, is any of them tabu?
     auto scanArcs = [&](int dn, const Pieces& ps, bool& anyNew, bool& anyTabu) {
@@ -163,7 +164,7 @@ Result runTabuFull(const Instance& I, const MethodOptions& o, LSContext& ctx, co
             if (fleetChanged) std::fill(dirty.begin(), dirty.end(), 1);          // the fleet penalty of other moves changed
             std::sort(after.begin(), after.end());
             for (long long k : before)
-                if (!std::binary_search(after.begin(), after.end(), k)) setTabu(k, it + tMin + rng.randrange(tMax - tMin + 1));
+                if (!std::binary_search(after.begin(), after.end(), k)) setTabu(k, (int)(it + tMin + rng.randrange(tMax - tMin + 1)));
         }
         const double feasObj = evaluate(exQ, exD);
         const bool okQ = exQ < 1e-9, okD = exD < 1e-9;
@@ -354,7 +355,7 @@ Result runAlnsFull(const Instance& I, const MethodOptions& o, LSContext& ctx, co
 
     Solution cur = init.nonEmpty();
     double curO = objective(I, cur, o.lamFleet);
-    const double Tstart = -w * std::max(cur.cost(I), 1e-9) / std::log(0.5), cool = std::pow(coolTotal, 1.0 / std::max(1, o.iters));
+    const double Tstart = -w * std::max(cur.cost(I), 1e-9) / std::log(0.5), cool = std::pow(coolTotal, 1.0 / std::max<iter_t>(1, o.iters));
     double temp = Tstart;
 
     const bool useHist = (long long)N * N <= 30000000LL;             // historical node-pair removal needs an N x N table
@@ -414,7 +415,7 @@ Result runAlnsFull(const Instance& I, const MethodOptions& o, LSContext& ctx, co
     auto adapt = [&](std::vector<double>& ws, std::vector<double>& sc, std::vector<double>& us) {
         for (size_t i = 0; i < ws.size(); i++) { if (us[i] > 0) ws[i] = std::max(0.01, (1 - react) * ws[i] + react * sc[i] / us[i]); sc[i] = us[i] = 0; }
     };
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         const int di = roulette(wd), ri = roulette(wr), ni = roulette(wn), q = qa + rng.randrange(qb - qa + 1);
@@ -644,7 +645,7 @@ Result runGaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
         return a.bf <= b.bf ? a : b;
     };
 
-    int initLeft = 4 * mu, it;
+    int initLeft = 4 * mu; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         const bool offspring = !(it == 1 || initLeft > 0 || F.v.size() + X.v.size() < 2);
@@ -846,7 +847,7 @@ Result runIlsFull(const Instance& I, const MethodOptions& o, const LSContext& ct
     const double restartAlpha = par(o, "alpha", 0.3);
     Solution cur = init.nonEmpty();
     double curO = objective(I, cur, o.lamFleet);
-    int fails = 0, it;
+    int fails = 0; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         if (it == 1 || fails >= maxFails) {                           // (re)start
@@ -885,10 +886,10 @@ Result runSaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
         if (w.move(rng, KINDS_NEW, m) && m.delta > 1e-9) { dmax = std::max(dmax, m.delta); dmin = std::min(dmin, m.delta); }
     if (dmax <= 0) { dmax = 1; dmin = 0.01; }
     dmin = std::max(dmin, std::min(dmax, par(o, "tfloor", 0.002) * w.cost / (I.n + init.nRoutes())));   // not below 0.2 % of an average arc
-    const double Ts = dmax, Tf = dmin, beta = (Ts - Tf) / (std::max(1, o.iters) * Ts * Tf);
+    const double Ts = dmax, Tf = dmin, beta = (Ts - Tf) / (std::max<iter_t>(1, o.iters) * Ts * Tf);
     const int resetAfter = std::max(1, (int)(par(o, "resetfactor", 20) * I.n));
     double temp = Ts, Treset = Ts, Tbest = Tf, cur = w.cost;          // Tbest: temperature at which the best solution was found
-    int rejected = 0, it;
+    int rejected = 0; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         bool taken = false;
@@ -924,9 +925,9 @@ Result runTaFull(const Instance& I, const MethodOptions& o, const LSContext& ctx
     Tracker T(I, init, o.lamFleet, o.target);
     const double th0 = 0.05 * w.cost / (I.n + init.nRoutes());
     const int window = std::max(50, I.n);
-    const double lower = std::pow(0.01, std::min(1.0, (double)window / std::max(1, o.iters))), raise = std::pow(lower, -20.0);
+    const double lower = std::pow(0.01, std::min(1.0, (double)window / std::max<iter_t>(1, o.iters))), raise = std::pow(lower, -20.0);
     double th = th0, cur = w.cost;
-    int accepted = 0, it;
+    int accepted = 0; iter_t it;
     Cand m;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
@@ -970,7 +971,7 @@ Result runRtrFull(const Instance& I, const MethodOptions& o, const LSContext& ct
     double cur = st->objective(), record = cur;
     std::vector<int> order(n);
     std::iota(order.begin(), order.end(), 0);
-    int fails = 0, step = 0, it;
+    int fails = 0, step = 0; iter_t it;
     bool improvedRound = false;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
@@ -1054,7 +1055,7 @@ Result runVnsFull(const Instance& I, const MethodOptions& o, const LSContext& ct
     double curO = objective(I, cur, o.lamFleet);
     T.offer(cur, curO);
     const double T0 = par(o, "t0", 0.5) * cur.cost(I) / (I.n + cur.nRoutes());      // default: half an average arc
-    int k = 1, it;
+    int k = 1; iter_t it;
     std::vector<int> touched;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
@@ -1083,7 +1084,7 @@ Result runGraspFull(const Instance& I, const MethodOptions& o, LSContext& ctx, c
     const DepotOrder dord = buildDepotOrder(I);
     const SavData S = buildSavings(I, ctx, dord);
     ReactiveAlpha ra;
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         const int a = ra.pick(rng);
@@ -1163,7 +1164,7 @@ Result runLnsFull(const Instance& I, const MethodOptions& o, LSContext& ctx, con
     const int qMin = std::min(2, I.n - 1), qMax = std::max(qMin, std::min(30, I.n / 2)), growAfter = 100;
     Solution cur = init.nonEmpty();
     double curO = objective(I, cur, o.lamFleet);
-    int q = qMin, fails = 0, it;
+    int q = qMin, fails = 0; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         Part P(I, cur);
@@ -1196,7 +1197,7 @@ Result runIgFull(const Instance& I, const MethodOptions& o, LSContext& ctx, cons
     double curO = objective(I, cur, o.lamFleet);
     T.offer(cur, curO);
     const double temp = par(o, "temp", 0.05) * cur.cost(I) / (I.n + cur.nRoutes());
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         Part P(I, cur);
@@ -1270,7 +1271,7 @@ Result runAcoFull(const Instance& I, const MethodOptions& o, LSContext& ctx, con
         return st.solution();
     };
     std::vector<std::pair<double, Solution>> colony;
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         Solution s = descend(ctx, construct(), o, rng);
@@ -1334,7 +1335,7 @@ Result runGraspPrFull(const Instance& I, const MethodOptions& o, LSContext& ctx,
             add(makeInd(I, dord, s, o.lamFleet));
         }
     };
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         if (elite.size() >= 3 && rng.random() < pEvo) {
@@ -1408,7 +1409,7 @@ Result runScatterFull(const Instance& I, const MethodOptions& o, LSContext& ctx,
         return descend(ctx, P.toSolution(), o, rng, &rm);
     };
     ref.push_back(member(init.nonEmpty()));
-    int toStart = b - 1, it;
+    int toStart = b - 1; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         if (toStart > 0) {                                            // initial reference set / regeneration of the diverse part
@@ -1490,7 +1491,7 @@ Result runKeysFull(const Instance& I, const MethodOptions& o, const LSContext& c
     };
     struct KI { Keys keys; double o; };
     auto byO = [](const KI& a, const KI& b) { return a.o < b.o; };
-    int it = 1;
+    iter_t it = 1;
     if (id == "brkga-f") {
         const int pop = std::max(6, ipar(o, "pop", 30)), ne = std::max(2, std::min(pop - 2, (int)std::floor(par(o, "pe", 0.2) * pop + 0.5))),
                   nm = std::max(0, std::min(pop - ne - 1, (int)std::floor(par(o, "pm", 0.15) * pop + 0.5))), restartAfter = std::max(1, ipar(o, "restart", 30));
@@ -1545,7 +1546,7 @@ Result runKeysFull(const Instance& I, const MethodOptions& o, const LSContext& c
                 sw.push_back(std::move(p));
                 if (sw.back().po < sw[gb].po) gb = (int)sw.size() - 1;
             } else {
-                const int pi = (it - 1) % swarm;
+                const int pi = (int)((it - 1) % swarm);
                 Pt& p = sw[pi];
                 int lb = pi;                                          // local best: ring neighbourhood
                 for (int d = -ring; d <= ring; d++) { const int j = ((pi + d) % swarm + swarm) % swarm; if (sw[j].po < sw[lb].po) lb = j; }
