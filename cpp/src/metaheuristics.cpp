@@ -449,7 +449,7 @@ Result sisrFast(const Instance& inst, const SisrOptions& o) {
     FastRR cand = cur;
     const double avg = initSol.cost(inst) / std::max(1, inst.n + initSol.nRoutes());
     const double T0 = o.t0Factor * avg, Tf = o.tfFactor * avg;
-    const double cool = std::pow(Tf / T0, 1.0 / std::max(1, o.iters));
+    const double cool = std::pow(Tf / T0, 1.0 / std::max<iter_t>(1, o.iters));
     double T = T0;
     const double tStart = now();
     Result res;
@@ -457,7 +457,7 @@ Result sisrFast(const Instance& inst, const SisrOptions& o) {
     auto pen = [&](const FastRR& s) { return o.lamFleet * s.fleetExcess(); };
     double curObj = cur.cost + pen(cur), bestObj = best.cost + pen(best);
     if (o.target > 0 && pen(best) == 0 && best.cost <= o.target * (1 + 1e-9)) res.reachedTarget = true;
-    int it = 0;
+    iter_t it = 0;
     static const bool prof = std::getenv("VRP_SISR_PROF") != nullptr;
     double tCopy = 0, tRuin = 0, tRec = 0, t1, t2;
     for (it = 1; it <= o.iters && !res.reachedTarget; it++) {
@@ -483,7 +483,7 @@ Result sisrFast(const Instance& inst, const SisrOptions& o) {
         if (o.timeLimit > 0 && (it & 63) == 0 && now() - tStart > o.timeLimit) break;
     }
     if (it > o.iters) it = o.iters;
-    if (prof) std::fprintf(stderr, "sisrFast profile: copy %.3f s, ruin %.3f s, recreate %.3f s, total %.3f s, %d iterations\n", tCopy, tRuin, tRec, now() - tStart, it);
+    if (prof) std::fprintf(stderr, "sisrFast profile: copy %.3f s, ruin %.3f s, recreate %.3f s, total %.3f s, %lld iterations\n", tCopy, tRuin, tRec, now() - tStart, (long long)it);
     res.best = best.toSolution();
     res.cost = res.best.cost(inst);
     res.iters = it;
@@ -512,7 +512,7 @@ Result sisr(const Instance& inst, const SisrOptions& o) {
     RRState best = cur;
     const double avg = avgEdge(inst, initSol);
     const double T0 = o.t0Factor * avg, Tf = o.tfFactor * avg;
-    const double cool = std::pow(Tf / T0, 1.0 / std::max(1, o.iters));
+    const double cool = std::pow(Tf / T0, 1.0 / std::max<iter_t>(1, o.iters));
     double T = T0;
     const double tStart = now();
     Result res;
@@ -520,7 +520,7 @@ Result sisr(const Instance& inst, const SisrOptions& o) {
     auto pen = [&](const RRState& s) { return o.lamFleet * s.fleetExcess(); };
     double curObj = cur.cost + pen(cur), bestObj = best.cost + pen(best);
     if (o.target > 0 && pen(best) == 0 && best.cost <= o.target * (1 + 1e-9)) res.reachedTarget = true;   // the start is already there
-    int it = 0;
+    iter_t it = 0;
     for (it = 1; it <= o.iters && !res.reachedTarget; it++) {
         RRState cand = cur;
         std::vector<int> removed = cand.ruin(rng, o.cbar, o.lmax, o.alpha);
@@ -608,12 +608,12 @@ Result ils(const Instance& inst, const IlsOptions& o) {
     res.opGain = st0.gain;
     const double avg = avgEdge(inst, cur);
     const double T0 = o.t0Factor * avg, Tf = o.tfFactor * avg;
-    const double cool = std::pow(Tf / T0, 1.0 / std::max(1, o.iters));
+    const double cool = std::pow(Tf / T0, 1.0 / std::max<iter_t>(1, o.iters));
     double T = T0;
     const double tStart = now();
     res.history.push_back({0, 0.0, best.cost(inst)});
     if (o.target > 0 && bestObj - best.cost(inst) < 1e-6 && best.cost(inst) <= o.target * (1 + 1e-9)) res.reachedTarget = true;
-    int it = 0;
+    iter_t it = 0;
     for (it = 1; it <= o.iters && !res.reachedTarget; it++) {
         RRState rr(*ctx, cur);
         std::vector<int> removed = rr.ruin(rng, o.cbar, o.lmax);
