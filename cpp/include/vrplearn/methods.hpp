@@ -21,7 +21,7 @@
 namespace vrp {
 
 struct MethodOptions {
-    int iters = -1;                              // -1: the default of the method (defaultIters)
+    iter_t iters = -1;                            // -1: the default of the method (defaultIters)
     unsigned long long seed = 0;
     double target = 0;                           // > 0: stop as soon as a feasible solution costs <= target (proven optima only)
     double timeLimit = 0;                        // seconds, 0 = none

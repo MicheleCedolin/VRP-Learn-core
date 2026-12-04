@@ -39,7 +39,7 @@ struct Tracker {
     double lam, t0, bestO;
     Solution best;
     Result res;
-    int it = 0;
+    iter_t it = 0;
     double target;                                 // > 0: stop once a feasible solution reaches it (bestO includes the fleet penalty)
     bool reached = false;
     Tracker(const Instance& inst, const Solution& init, double lamFleet, double tgt = 0) : I(inst), lam(lamFleet), t0(now()), target(tgt) {
@@ -63,19 +63,19 @@ struct Tracker {
     bool offer(const Solution& s) { return offer(s, objective(I, s, lam)); }
     // The clock is read about every 5 ms of work: every iteration for methods whose iteration is a whole descent, at most
     // every 64 iterations for cheap random moves.  Runs limited by iterations only are not affected.
-    mutable int nextCheck = 1, lastIt = 0;
+    mutable iter_t nextCheck = 1, lastIt = 0;
     mutable double lastT = 0;
     bool timeUp(double limit) const {
         if (reached) return true;                  // target reached: every method leaves its loop at the end of the iteration
         if (limit <= 0 || it < nextCheck) return false;
-        const double t = now() - t0, per = (t - lastT) / std::max(1, it - lastIt);
+        const double t = now() - t0, per = (t - lastT) / std::max<iter_t>(1, it - lastIt);
         const int stride = per > 0 ? std::max(1, std::min(64, (int)(0.005 / per))) : 64;
         lastT = t;
         lastIt = it;
         nextCheck = it + stride;
         return t > limit;
     }
-    Result finish(int done) {
+    Result finish(iter_t done) {
         res.best = best;
         res.cost = best.cost(I);
         res.iters = done;
@@ -540,17 +540,17 @@ Result runSA(const Instance& I, const MethodOptions& o, const LSContext& ctx, co
     PyRandom rng(o.seed);
     Walk w(ctx, init);
     Tracker T(I, init, o.lamFleet, o.target);
-    const int iters = o.iters, cycles = 3, len = (iters + cycles - 1) / cycles;
+    const iter_t iters = o.iters; const int cycles = 3; const iter_t len = (iters + cycles - 1) / cycles;
     const double t0 = 0.1, tf = 0.002, reheat = 0.5, avg = w.cost / (I.n + init.nRoutes());
     double cur = w.cost;
     Cand m;
-    int it;
+    iter_t it;
     for (it = 1; it <= iters; it++) {
         T.it = it;
         if (w.move(rng, KINDS_NEW, m)) {
             bool take = m.delta <= 0;
             if (!take) {                                                // geometric cooling in `cycles` cycles, each reheated to reheat x the previous start
-                const int c = (it - 1) / len, k = (it - 1) - c * len;
+                const int c = (int)((it - 1) / len); const iter_t k = (it - 1) - (iter_t)c * len;
                 const double T0 = t0 * avg * std::pow(reheat, c), Tf = std::min(tf * avg, T0 * 0.05);
                 take = rng.random() < std::exp(-m.delta / (T0 * std::pow(Tf / T0, (double)k / len)));
             }
@@ -575,11 +575,11 @@ Result runTabu(const Instance& I, const MethodOptions& o, const LSContext& ctx, 
     Walk w(ctx, init);
     Tracker T(I, init, o.lamFleet, o.target);
     const int cs = 30, tenure = 8, spread = 8;
-    std::unordered_map<long long, int> tabu;
+    std::unordered_map<long long, iter_t> tabu;
     auto key = [](int c, int r) { return (long long)c * 1000003LL + r; };
     double cur = w.cost;
     Cand m, best;
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         bool have = false;
@@ -646,7 +646,7 @@ Result runVNS(const Instance& I, const MethodOptions& o, const LSContext& ctx, c
     const int kmax = 5;
     Solution cur = init.nonEmpty();
     double curO = objective(I, cur, o.lamFleet);
-    int k = 1, it;
+    int k = 1; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         Walk w(ctx, cur);
@@ -848,7 +848,7 @@ Result runALNS(const Instance& I, const MethodOptions& o, LSContext& ctx, const 
     Solution cur = init.nonEmpty();
     double curO = objective(I, cur, o.lamFleet);
     const double avg = cur.cost(I) / (I.n + cur.nRoutes()), Tstart = t0f * avg, Tend = tff * avg;
-    const double cool = std::pow(Tend / Tstart, 1.0 / std::max(1, o.iters));
+    const double cool = std::pow(Tend / Tstart, 1.0 / std::max<iter_t>(1, o.iters));
     double temp = Tstart;
     std::vector<double> wd(3, 1.0), wr(2, 1.0), scd(3, 0.0), scr(2, 0.0), usd(3, 0.0), usr(2, 0.0);
     std::vector<long> totD(3, 0), totR(2, 0);
@@ -859,7 +859,7 @@ Result runALNS(const Instance& I, const MethodOptions& o, LSContext& ctx, const 
         for (int i = 0; i < (int)ws.size(); i++) { x -= ws[i]; if (x <= 0) return i; }
         return (int)ws.size() - 1;
     };
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         const int di = roulette(wd), ri = roulette(wr), q = qa + rng.randrange(qb - qa + 1);
@@ -1078,7 +1078,7 @@ Result runGA(const Instance& I, const MethodOptions& o, const LSContext& ctx, co
         for (int k = 1; k < tourn; k++) { const Ind* c = &pop[rng.randrange((int)pop.size())]; if (c->o < b->o) b = c; }
         return b;
     };
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         if ((int)pop.size() < popSize) {                                 // initial population: random giant tours, random depot genes, descent
@@ -1129,7 +1129,7 @@ Result runWalkRule(const Instance& I, const MethodOptions& o, const LSContext& c
     const double th0 = par(o, "th0", 0.05), dev0 = par(o, "dev0", 0.02), avg = w.cost / (I.n + init.nRoutes());
     double cur = w.cost;
     Cand m;
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         if (w.move(rng, KINDS_NEW, m)) {
@@ -1233,7 +1233,7 @@ Result runMultiStart(const Instance& I, const MethodOptions& o, const LSContext&
     PyRandom rng(o.seed);
     Tracker T(I, init, o.lamFleet, o.target);
     const DepotOrder dord = buildDepotOrder(I);
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         T.offer(grasp ? descend(ctx, graspConstruct(I, dord, rng, par(o, "alpha", 0.2)), o, rng) : randomStart(I, ctx, dord, o, rng));
@@ -1262,7 +1262,7 @@ Result runLnsIg(const Instance& I, const MethodOptions& o, LSContext& ctx, const
     const double band = 0.002;
     Solution cur = init.nonEmpty();
     double curO = objective(I, cur, o.lamFleet);
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         Solution cand;
@@ -1404,7 +1404,7 @@ Result runACO(const Instance& I, const MethodOptions& o, LSContext& ctx, const S
         return repairFleetLimit(I, s);
     };
     std::vector<std::pair<Solution, double>> colony;
-    int cycle = 0, it;
+    int cycle = 0; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         Solution s = descend(ctx, construct(), o, rng);
@@ -1444,7 +1444,7 @@ Result runGraspPR(const Instance& I, const MethodOptions& o, const LSContext& ct
         for (int i = 1; i < (int)elite.size(); i++) if (elite[i].o > elite[w].o) w = i;
         if (ind.o < elite[w].o - EPS) elite[w] = std::move(ind);
     };
-    int it;
+    iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         Solution x = descend(ctx, graspConstruct(I, dord, rng, 0.2), o, rng);
@@ -1514,7 +1514,7 @@ Result runScatter(const Instance& I, const MethodOptions& o, const LSContext& ct
         for (int i = (int)queue.size() - 1; i > 0; i--) std::swap(queue[i], queue[rng.randrange(i + 1)]);
     };
     enum Phase { INIT, COMB, REGEN } phase = INIT;
-    int regen = 0, it;
+    int regen = 0; iter_t it;
     for (it = 1; it <= o.iters; it++) {
         T.it = it;
         if (phase == INIT) {
@@ -1600,7 +1600,7 @@ Result runKeys(const Instance& I, const MethodOptions& o, const LSContext& ctx, 
     KeyEval ev{I, ctx, dord, o, rng, T, id == "rkrs" ? 0.0 : 0.05};
     struct KI { Keys keys; double o; };
     auto byO = [](const KI& a, const KI& b) { return a.o < b.o; };
-    int it = 1;
+    iter_t it = 1;
     if (id == "rkrs") {
         for (; it <= o.iters; it++) { T.it = it; ev(randomKeys(I, rng)); if (T.timeUp(o.timeLimit)) break; }
     } else if (id == "brkga") {

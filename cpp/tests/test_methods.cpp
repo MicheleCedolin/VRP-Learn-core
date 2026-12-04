@@ -557,3 +557,34 @@ TEST(ga_f_design_switches) {
     try { runMethod("sisr", a, bad); } catch (const std::exception&) { thrown = true; }
     CHECK_MSG(thrown, "x_ switches of ga-f must be rejected by other methods");
 }
+
+// A budget above 2^31 iterations is accepted by every method and the counters stay 64 bit (a short time limit ends the run; with a 32-bit
+// counter the budget would wrap and the run would stop at once or never).  tabu-f keeps 32-bit iteration numbers in its tabu memory and refuses.
+TEST(iteration_counts_are_64_bit) {
+    const Instance a = generate(gen(60, 1, 31));
+    const iter_t big = 5000000000LL;
+    auto check = [&](const std::string& what, const Result& r) {
+        CHECK_MSG(r.iters >= 1 && r.iters <= big, what << ": iterations " << r.iters);
+        CHECK_MSG(r.best.violations(a).empty(), what << ": infeasible");
+        iter_t prev = 0;
+        for (const HistoryEntry& h : r.history) { CHECK_MSG(h.iter >= prev, what << ": history iterations decrease"); prev = h.iter; }
+        CHECK_MSG(prev <= r.iters, what << ": history beyond the iteration count");
+    };
+    std::vector<std::string> ids = methodIds();
+    for (const std::string& id : fullMethodIds()) ids.push_back(id);
+    for (const std::string& id : ids) {
+        MethodOptions o;
+        o.iters = big; o.seed = 3; o.timeLimit = 0.15;
+        if (id == "tabu-f") {
+            bool thrown = false;
+            try { runMethod(id, a, o); } catch (const std::exception&) { thrown = true; }
+            CHECK_MSG(thrown, "tabu-f must refuse more than 2e9 iterations");
+            continue;
+        }
+        check(id, runMethod(id, a, o));
+    }
+    SisrOptions so; so.iters = big; so.seed = 3; so.timeLimit = 0.15;
+    check("sisr", sisr(a, so));
+    IlsOptions io; io.iters = big; io.seed = 3; io.timeLimit = 0.15;
+    check("ils", ils(a, io));
+}
