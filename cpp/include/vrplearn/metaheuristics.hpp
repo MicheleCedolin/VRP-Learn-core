@@ -38,14 +38,15 @@ private:
     void recompute(size_t r);
 };
 
-struct HistoryEntry { int iter; double seconds; double cost; };
+using iter_t = long long;                          // iteration counts: 64 bit, the budget of a long run exceeds 2^31 (cheap moves, F = 268)
+struct HistoryEntry { iter_t iter; double seconds; double cost; };
 
 struct NamedStat { std::string name; long count; double value; };
 
 struct Result {
     Solution best;
     double cost = 0;
-    int iters = 0;
+    iter_t iters = 0;
     double seconds = 0;
     std::vector<HistoryEntry> history;
     bool reachedTarget = false;                 // the run stopped early because a feasible solution reached Options::target
@@ -55,7 +56,7 @@ struct Result {
 };
 
 struct SisrOptions {
-    int iters = 20000;
+    iter_t iters = 20000;
     unsigned long long seed = 0;
     double timeLimit = 0;                       // seconds, 0 = none
     double target = 0;                          // > 0: stop as soon as a feasible solution costs <= target (use proven optima only)
@@ -75,7 +76,7 @@ Result sisr(const Instance& inst, const SisrOptions& opt = SisrOptions());
 int fastRRSelfCheck(const Instance& inst, int steps, unsigned long long seed, std::string* msg = nullptr);
 
 struct IlsOptions {
-    int iters = 500;
+    iter_t iters = 500;
     unsigned long long seed = 0;
     double timeLimit = 0;
     double target = 0;                          // as in SisrOptions
